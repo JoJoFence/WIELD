@@ -1,0 +1,334 @@
+"""Quest 3 → robot end-effector retargeting.
+
+Implements the same `(target_pose, grip)` interface as the scripted state
+machines in `pickup_play.py`, sourced from the operator's Quest controller
+poses instead. Identical downstream so the existing low-level reach policy
+just runs against this command stream.
+
+Frame mapping (Quest XR/OpenGL → robot pelvis frame):
+    Quest +x (right)   → robot -y  (right of robot)
+    Quest +y (up)      → robot +z  (up)
+    Quest -z (forward) → robot +x  (forward)
+
+Retargeting strategy: RELATIVE / DELTA control. At calibration the operator
+holds the controllers in any neutral pose; that pose becomes the "zero"
+reference. Subsequent commands are deltas applied to the robot's reference
+palm pose. This is what HumanPlus / OmniH2O / GELLO / most teleop systems
+do — operators don't have to start in an awkward pose to match the robot.
+
+Trigger acts as the grip command (analog 0..1). Joysticks reserved for the
+future locomotion command (vx, vy, yaw_rate); no effect today.
+
+Buttons:
+    A (right) — recalibrate (recapture references at current pose)
+    B (right) — pause command emission (target stays at last value)
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Optional
+
+import numpy as np
+import torch
+
+from .oculus_interface import OculusFrame, OculusInterface
+
+
+# Rotation from Quest world frame to robot pelvis frame.
+# Derived from axis mapping:
+#   Quest +x → robot -y;  Quest +y → robot +z;  Quest -z → robot +x.
+# As a 3x3 matrix R such that v_robot = R @ v_quest.
+_R_QUEST_TO_ROBOT = np.array([
+    [0.0, 0.0, -1.0],
+    [-1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+], dtype=np.float32)
+# Same rotation as a unit quaternion (w, x, y, z). Used to rotate quat
+# deltas via similarity transform: q_robot_delta = q_R * q_quest_delta * q_R^-1.
+_Q_QUEST_TO_ROBOT = np.array([0.5, 0.5, -0.5, -0.5], dtype=np.float32)
+
+
+@dataclass
+class QuestControllerCfg:
+    """Config for QuestController."""
+    stub: bool = False
+    """If True (or if oculus_reader is unavailable), use a stub interface
+    that returns identity poses + zero inputs. Useful for code-path testing
+    without the device."""
+
+    ip_address: Optional[str] = None
+    """IP address of the Quest headset for WiFi-bridged ADB. None means
+    use the USB connection."""
+
+    position_scale: float = 1.0
+    """Scale on Quest position deltas before they apply to the robot palm.
+    1.0 = 1 m hand motion → 1 m palm motion. Drop to ≤0.5 for fine work."""
+
+    use_left: bool = False
+    """Drive the left palm from the left Quest controller. Default off
+    (right-hand-only is the common pickup demo case)."""
+
+    use_right: bool = True
+    """Drive the right palm from the right Quest controller."""
+
+    grip_source: str = "trigger"
+    """Which Quest analog signal becomes the grip command — 'trigger'
+    (preferred for finray pinch) or 'grip' (the side button)."""
+
+
+# ---------- Quaternion helpers (numpy, all wxyz) ----------
+
+def _quat_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Hamilton product (w, x, y, z) * (w, x, y, z)."""
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ], dtype=q1.dtype)
+
+
+def _quat_conj(q: np.ndarray) -> np.ndarray:
+    return np.array([q[0], -q[1], -q[2], -q[3]], dtype=q.dtype)
+
+
+def _mat_to_quat(R: np.ndarray) -> np.ndarray:
+    """3x3 rotation matrix → unit quaternion (w, x, y, z)."""
+    trace = R[0, 0] + R[1, 1] + R[2, 2]
+    if trace > 0.0:
+        s = np.sqrt(trace + 1.0) * 2.0
+        w = 0.25 * s
+        x = (R[2, 1] - R[1, 2]) / s
+        y = (R[0, 2] - R[2, 0]) / s
+        z = (R[1, 0] - R[0, 1]) / s
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2.0
+        w = (R[2, 1] - R[1, 2]) / s
+        x = 0.25 * s
+        y = (R[0, 1] + R[1, 0]) / s
+        z = (R[0, 2] + R[2, 0]) / s
+    elif R[1, 1] > R[2, 2]:
+        s = np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2.0
+        w = (R[0, 2] - R[2, 0]) / s
+        x = (R[0, 1] + R[1, 0]) / s
+        y = 0.25 * s
+        z = (R[1, 2] + R[2, 1]) / s
+    else:
+        s = np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2.0
+        w = (R[1, 0] - R[0, 1]) / s
+        x = (R[0, 2] + R[2, 0]) / s
+        y = (R[1, 2] + R[2, 1]) / s
+        z = 0.25 * s
+    q = np.array([w, x, y, z], dtype=R.dtype)
+    return q / max(np.linalg.norm(q), 1e-9)
+
+
+def _quest_pose_to_pos_quat(pose: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Decompose a 4×4 transformation matrix into (pos, quat_wxyz)."""
+    pos = pose[:3, 3].astype(np.float32, copy=True)
+    quat = _mat_to_quat(pose[:3, :3].astype(np.float32, copy=False))
+    return pos, quat
+
+
+# ---------- Per-side state ----------
+
+@dataclass
+class _SideState:
+    """Per-controller calibration + last-frame snapshot."""
+    enabled: bool
+    # Reference Quest pose at last calibration (None until calibrated).
+    ref_quest_pos: Optional[np.ndarray] = None
+    ref_quest_quat: Optional[np.ndarray] = None
+    # Reference robot palm pose at last calibration (in pelvis frame).
+    ref_palm_pos_b: Optional[np.ndarray] = None
+    ref_palm_quat_b: Optional[np.ndarray] = None
+    # Last-emitted target (held when paused or tracking is lost).
+    last_target_pos_b: Optional[np.ndarray] = None
+    last_target_quat_b: Optional[np.ndarray] = None
+    last_grip: float = 0.0
+
+    def is_calibrated(self) -> bool:
+        return self.ref_quest_pos is not None and self.ref_palm_pos_b is not None
+
+
+class QuestController:
+    """Quest 3 → robot end-effector pose retargeting.
+
+    Calibration model:
+      * Operator brings the Quest controller(s) to a comfortable neutral
+        pose, then triggers `calibrate(robot_state)`.
+      * From that point on, controller motion is interpreted as a delta
+        from the calibration pose, transformed into pelvis frame, and
+        added to the robot palm's pelvis-frame pose at calibration time.
+      * Pressing the right A button at any time recalibrates in place.
+      * Pressing the right B button pauses command emission (target stays
+        latched at the last value).
+
+    Single-env: `num_envs` parameter exists only so the returned tensors
+    are shape-compatible with the rest of the pipeline. All envs receive
+    the same teleop command (one human operator).
+    """
+
+    def __init__(self, cfg: QuestControllerCfg, num_envs: int, device: str):
+        self.cfg = cfg
+        self.num_envs = num_envs
+        self.device = device
+
+        self._oculus = OculusInterface(ip_address=cfg.ip_address, stub=cfg.stub)
+
+        self._left = _SideState(enabled=cfg.use_left)
+        self._right = _SideState(enabled=cfg.use_right)
+        self._paused = False
+
+    def close(self):
+        self._oculus.close()
+
+    # ---------- Public API ----------
+
+    def calibrate(
+        self,
+        right_palm_pos_b: Optional[torch.Tensor] = None,
+        right_palm_quat_b: Optional[torch.Tensor] = None,
+        left_palm_pos_b: Optional[torch.Tensor] = None,
+        left_palm_quat_b: Optional[torch.Tensor] = None,
+    ):
+        """Capture the current Quest poses + robot palm poses as references.
+
+        Per-env tensors are shape `(num_envs, 3)` for position and
+        `(num_envs, 4)` for quat (wxyz). We use env-0's row as the reference
+        — the same teleop command goes to all envs.
+        """
+        frame = self._oculus.poll()
+
+        if self._right.enabled and frame.right_pose is not None and right_palm_pos_b is not None:
+            r_pos, r_quat = _quest_pose_to_pos_quat(frame.right_pose)
+            self._right.ref_quest_pos = r_pos
+            self._right.ref_quest_quat = r_quat
+            self._right.ref_palm_pos_b = right_palm_pos_b[0].detach().cpu().numpy().astype(np.float32)
+            self._right.ref_palm_quat_b = right_palm_quat_b[0].detach().cpu().numpy().astype(np.float32)
+            self._right.last_target_pos_b = self._right.ref_palm_pos_b.copy()
+            self._right.last_target_quat_b = self._right.ref_palm_quat_b.copy()
+
+        if self._left.enabled and frame.left_pose is not None and left_palm_pos_b is not None:
+            l_pos, l_quat = _quest_pose_to_pos_quat(frame.left_pose)
+            self._left.ref_quest_pos = l_pos
+            self._left.ref_quest_quat = l_quat
+            self._left.ref_palm_pos_b = left_palm_pos_b[0].detach().cpu().numpy().astype(np.float32)
+            self._left.ref_palm_quat_b = left_palm_quat_b[0].detach().cpu().numpy().astype(np.float32)
+            self._left.last_target_pos_b = self._left.ref_palm_pos_b.copy()
+            self._left.last_target_quat_b = self._left.ref_palm_quat_b.copy()
+
+    def step(self) -> dict:
+        """Poll Quest, emit per-env (pose, grip, root_vel) command tensors.
+
+        Returns a dict with these torch tensors (all on `self.device`):
+            right_target_pos_b: (N, 3)
+            right_target_quat_b: (N, 4)  wxyz
+            right_grip: (N,)
+            left_target_pos_b: (N, 3)
+            left_target_quat_b: (N, 4)
+            left_grip: (N,)
+            root_vel_cmd: (N, 3)  (vx, vy, yaw_rate); zero until a loco
+                                  policy consumes it
+        Plus:
+            paused: bool
+            recalibrate_requested: bool   (caller should call calibrate)
+        """
+        frame = self._oculus.poll()
+
+        # Button handling
+        recalibrate = bool(frame.button_A)
+        if frame.button_B:
+            self._paused = True
+        # Pressing the right joystick re-enables (clears pause).
+        if frame.button_RJ:
+            self._paused = False
+
+        # Update each side
+        right_pos, right_quat, right_grip = self._update_side(
+            self._right, frame.right_pose,
+            grip=frame.right_trigger if self.cfg.grip_source == "trigger" else frame.right_grip,
+        )
+        left_pos, left_quat, left_grip = self._update_side(
+            self._left, frame.left_pose,
+            grip=frame.left_trigger if self.cfg.grip_source == "trigger" else frame.left_grip,
+        )
+
+        # Joystick → root velocity command (vx, vy, yaw). Linear-only for
+        # left stick; yaw on right stick X. Scales are placeholders until a
+        # loco policy is wired.
+        root_vel = np.array([
+            frame.left_joystick[1],   # forward (+y on stick = forward)
+            -frame.left_joystick[0],  # lateral (+x on stick = right; flip to robot +y left)
+            -frame.right_joystick[0], # yaw (right stick X; +x = clockwise = -yaw)
+        ], dtype=np.float32)
+
+        # Broadcast all per-env tensors
+        N = self.num_envs
+        D = self.device
+
+        def _t(arr, shape):
+            return torch.from_numpy(arr).to(D).expand(N, *shape).clone()
+
+        return {
+            "right_target_pos_b": _t(right_pos, (3,)),
+            "right_target_quat_b": _t(right_quat, (4,)),
+            "right_grip": _t(np.array([right_grip], dtype=np.float32), ()).expand(N).clone(),
+            "left_target_pos_b": _t(left_pos, (3,)),
+            "left_target_quat_b": _t(left_quat, (4,)),
+            "left_grip": _t(np.array([left_grip], dtype=np.float32), ()).expand(N).clone(),
+            "root_vel_cmd": _t(root_vel, (3,)),
+            "paused": self._paused,
+            "recalibrate_requested": recalibrate,
+        }
+
+    # ---------- Internal ----------
+
+    def _update_side(
+        self,
+        side: _SideState,
+        quest_pose: Optional[np.ndarray],
+        grip: float,
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        """Return (target_pos_b, target_quat_b, grip) for one side.
+
+        If the side is disabled or not yet calibrated, returns the last
+        target (or zero pose if never set). If tracking is lost (no
+        quest_pose), holds the last target.
+        """
+        # Disabled or no calibration: emit a sentinel pose.
+        if not side.enabled or not side.is_calibrated():
+            zero_pos = np.zeros(3, dtype=np.float32)
+            zero_quat = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32)
+            return (
+                side.last_target_pos_b if side.last_target_pos_b is not None else zero_pos,
+                side.last_target_quat_b if side.last_target_quat_b is not None else zero_quat,
+                0.0,
+            )
+
+        # Tracking lost or paused: hold last target.
+        if quest_pose is None or self._paused:
+            return side.last_target_pos_b.copy(), side.last_target_quat_b.copy(), side.last_grip
+
+        # Decompose current pose, compute deltas in Quest frame, transform
+        # into robot pelvis frame, add to reference robot palm pose.
+        cur_pos, cur_quat = _quest_pose_to_pos_quat(quest_pose)
+        delta_pos_quest = (cur_pos - side.ref_quest_pos) * self.cfg.position_scale
+        delta_pos_robot = _R_QUEST_TO_ROBOT @ delta_pos_quest
+        target_pos_b = side.ref_palm_pos_b + delta_pos_robot
+
+        # Quat delta = current * conj(reference) — relative rotation in Quest frame
+        delta_q_quest = _quat_mul(cur_quat, _quat_conj(side.ref_quest_quat))
+        # Conjugate to robot frame: q_R * delta * q_R^-1
+        delta_q_robot = _quat_mul(_Q_QUEST_TO_ROBOT, _quat_mul(delta_q_quest, _quat_conj(_Q_QUEST_TO_ROBOT)))
+        target_quat_b = _quat_mul(delta_q_robot, side.ref_palm_quat_b)
+        target_quat_b = target_quat_b / max(np.linalg.norm(target_quat_b), 1e-9)
+
+        side.last_target_pos_b = target_pos_b
+        side.last_target_quat_b = target_quat_b
+        side.last_grip = grip
+
+        return target_pos_b, target_quat_b, grip
