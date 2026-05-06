@@ -1,6 +1,7 @@
 """Unitree G1 articulation config — custom URDF + BeyondMimic gains.
 
-Asset: user-supplied URDF at `/home/jonas/g1_env/assets/g1_custom/`. This
+Asset: user-supplied URDF at `assets/g1_custom/` (in-repo, relative to the
+WIELD root). This
 URDF includes:
   - Stock 29 G1 DoFs (legs 12 + waist 3 + arms 14)
   - `jetson_payload` link fixed to the torso (back-mounted compute + battery)
@@ -48,7 +49,12 @@ DAMPING_4010 = 2.0 * DAMPING_RATIO * ARMATURE_4010 * NATURAL_FREQ
 
 
 # --- Asset path -------------------------------------------------------------
-G1_URDF_PATH = "/home/jonas/g1_env/assets/g1_custom/g1_29dof_rev_1_0_with_payloads_and_gripper.urdf"
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.abspath(os.path.join(_THIS_DIR, "..", ".."))
+G1_URDF_PATH = os.path.join(
+    _REPO_ROOT, "assets", "g1_custom",
+    "g1_29dof_rev_1_0_with_payloads_and_gripper.urdf",
+)
 
 
 G1_WHOLE_BODY_CFG = ArticulationCfg(

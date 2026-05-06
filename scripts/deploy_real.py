@@ -1,0 +1,384 @@
+#!/usr/bin/env python3
+"""Real-robot deploy of the reach policy + Quest 3 teleop + MuJoCo mirror viz.
+
+Differences from deploy_sim.py:
+  - Source/sink is G1RobotBridge (unitree_sdk2_python + dex1_1_service)
+    instead of G1MujocoSim. Same dataclass, same API.
+  - MuJoCo is loaded as a passive viewer that mirrors the real robot's
+    joint state. Physics is NOT stepped. Used only for visualization +
+    sanity-checking commands.
+  - Watchdog default is more aggressive (any hiccup → e-stop).
+
+PRE-FLIGHT (do these once):
+  1. Robot in EDU mode, on the right network, motors enabled but DAMPED.
+  2. dex1_1_gripper_server daemon running on the Jetson:
+         sudo ./dex1_1_gripper_server --network <iface>
+     Confirm with `./test_dex1_1_gripper_server -l -r` (qs near 0 means
+     fresh calibration).
+  3. Operator wearing/holding Quest 3, ready to slap the L-Y E-STOP.
+  4. Robot mounted on a stand or with a spotter — first run WILL surprise
+     you when the policy snaps the arm to the calibrated pose.
+
+Usage:
+    sudo python scripts/deploy_real.py --network eth0
+    # (sudo because unitree_sdk2 typically needs raw socket access)
+"""
+
+import argparse
+import os
+import sys
+import time
+from datetime import datetime
+
+import numpy as np
+
+sys.stdout.reconfigure(line_buffering=True)
+
+from g1_deploy import (
+    ReachPolicyRunner,
+    G1RobotBridge,
+    SafetyController,
+    SafetyMode,
+    joint_limits_from_mjcf,
+)
+from g1_deploy.kinematics import G1Kinematics, find_default_mjcf
+from g1_deploy.obs_builder import ReachObsBuilder
+from g1_teleop import QuestController, QuestControllerCfg
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--artifacts_dir", type=str, default="deploy_artifacts/reach_v1")
+    p.add_argument("--mjcf", type=str, default=None)
+    # Robot network
+    p.add_argument("--network", type=str, default="eth0",
+                   help="Network interface for the unitree_sdk2 + dex1_1 DDS bus.")
+    p.add_argument("--no_left_gripper", action="store_true")
+    p.add_argument("--no_right_gripper", action="store_true")
+    p.add_argument("--gripper_q_open", type=float, default=5.5,
+                   help="Motor q value (rad) corresponding to fully-open gripper.")
+    # Quest
+    p.add_argument("--stub", action="store_true",
+                   help="Use stubbed Quest. Combined with the real robot, this means the robot "
+                        "just holds its calibration pose — useful as the very first integration test.")
+    p.add_argument("--quest_ip", type=str, default=None)
+    p.add_argument("--position_scale", type=float, default=1.0)
+    # Safety
+    p.add_argument("--max_delta_per_step", type=float, default=0.10,
+                   help="More conservative than sim's 0.15 — real motors hit stops harder.")
+    p.add_argument("--safe_range_factor", type=float, default=0.85,
+                   help="Tighter than sim's 0.95 — leave physical hard-stop margin.")
+    p.add_argument("--estop_ramp_s", type=float, default=2.5)
+    p.add_argument("--watchdog_miss_threshold", type=int, default=5,
+                   help="Aggressive on real robot — any sustained jitter triggers e-stop.")
+    p.add_argument("--start_in_estop", action="store_true",
+                   help="Boot into ESTOP_HELD so robot ramps to default before any policy "
+                        "commands. Operator must press resume to enter NORMAL. RECOMMENDED.")
+    # Recording / output
+    p.add_argument("--demo_dir", type=str, default="demos_real")
+    p.add_argument("--run_name", type=str, default=None)
+    p.add_argument("--no_record", action="store_true")
+    # Visualization
+    p.add_argument("--no_render", action="store_true",
+                   help="Skip the MuJoCo mirror viewer (e.g., headless deploy).")
+    p.add_argument("--policy_provider", type=str, default="auto",
+                   choices=["auto", "cpu", "cuda"])
+    return p.parse_args()
+
+
+def _resolve_providers(arg):
+    import onnxruntime as ort
+    available = ort.get_available_providers()
+    if arg == "cpu":
+        return ["CPUExecutionProvider"]
+    if arg == "cuda":
+        if "CUDAExecutionProvider" not in available:
+            print("[deploy_real] CUDA EP not available; CPU.", flush=True)
+            return ["CPUExecutionProvider"]
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    return None
+
+
+# ---- Episode recorder (clone of deploy_sim's; trivial dep avoidance) ----
+
+class EpisodeRecorder:
+    def __init__(self, out_dir):
+        self.out_dir = out_dir
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        self.buffers = {}
+        self.episode_idx = 0
+
+    def start(self):
+        self.buffers = {}
+
+    def append(self, **kwargs):
+        for k, v in kwargs.items():
+            self.buffers.setdefault(k, []).append(np.asarray(v))
+
+    def flush(self):
+        if not self.out_dir or not self.buffers:
+            return None
+        steps = len(next(iter(self.buffers.values())))
+        if steps < 5:
+            return None
+        path = os.path.join(self.out_dir, f"episode_{self.episode_idx:04d}.npz")
+        arrays = {k: np.stack(v, axis=0) for k, v in self.buffers.items()}
+        np.savez_compressed(path, **arrays)
+        self.episode_idx += 1
+        return f"{path}  ({steps} steps)"
+
+
+def _world_to_base_pose(pos_w, quat_w, base_pos_w, base_quat_w):
+    """Quat-conjugate transform; same as in deploy_sim."""
+    from g1_deploy.obs_builder import quat_apply_inverse
+    qc = np.array([base_quat_w[0], -base_quat_w[1], -base_quat_w[2], -base_quat_w[3]],
+                  dtype=base_quat_w.dtype)
+    delta = pos_w - base_pos_w
+    pos_b = quat_apply_inverse(base_quat_w, delta)
+    # Quat: q_b = qc * q_w
+    w1, x1, y1, z1 = qc; w2, x2, y2, z2 = quat_w
+    quat_b = np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ], dtype=quat_w.dtype)
+    return pos_b, quat_b
+
+
+def main():
+    args = parse_args()
+    mjcf = args.mjcf or find_default_mjcf()
+
+    # ---- Policy ----
+    runner = ReachPolicyRunner.from_dir(
+        args.artifacts_dir, providers=_resolve_providers(args.policy_provider)
+    )
+    print(f"[deploy_real] policy: {args.artifacts_dir}", flush=True)
+
+    # ---- Robot bridge (will block on import if SDK missing) ----
+    bridge = G1RobotBridge(
+        joint_order_bfs=runner.joint_order_bfs,
+        network_interface=args.network,
+        enable_left_gripper=not args.no_left_gripper,
+        enable_right_gripper=not args.no_right_gripper,
+        gripper_q_open=args.gripper_q_open,
+    )
+    print(f"[deploy_real] waiting for first LowState on {args.network}...", flush=True)
+    bridge.wait_until_ready(timeout_s=10.0)
+    print("[deploy_real] robot bridge ready.", flush=True)
+
+    # ---- Kinematics + obs builder ----
+    kin = G1Kinematics(mjcf, joint_order_bfs=runner.joint_order_bfs)
+    obs_builder = ReachObsBuilder(
+        kinematics=kin,
+        default_joint_pos_bfs=runner.default_joint_pos,
+        action_dim=runner.action_dim,
+    )
+
+    # ---- Quest ----
+    quest_cfg = QuestControllerCfg(
+        stub=args.stub,
+        ip_address=args.quest_ip,
+        position_scale=args.position_scale,
+        use_right=True,
+        use_left=False,
+    )
+    ctrl = QuestController(quest_cfg, num_envs=1, device="cpu")
+
+    # ---- Safety ----
+    # Joint limits sourced from the MJCF (we trust the MJCF's jnt_range
+    # since it tracks the real robot's URDF).
+    import mujoco
+    tmp_model = mujoco.MjModel.from_xml_path(mjcf)
+    lo, hi = joint_limits_from_mjcf(tmp_model, runner.joint_order_bfs)
+    safety = SafetyController(
+        default_joint_pos_bfs=runner.default_joint_pos,
+        joint_lower_limits_bfs=lo,
+        joint_upper_limits_bfs=hi,
+        max_delta_per_step=args.max_delta_per_step,
+        safe_range_factor=args.safe_range_factor,
+        estop_ramp_seconds=args.estop_ramp_s,
+        control_dt=bridge.dt_policy,
+    )
+
+    # Seed safety with the robot's CURRENT joint pose so the first command
+    # doesn't try to jump from default to wherever the robot actually is.
+    state = bridge.get_state()
+    safety.seed(state.joint_pos_bfs)
+
+    if args.start_in_estop:
+        safety.request_estop("startup")
+        # Pre-load last_safe with current pose so the ramp starts smoothly.
+        print("[deploy_real] starting in ESTOP — robot will ramp to default. "
+              "Press R-stick to release.", flush=True)
+
+    # ---- Demo recorder ----
+    run_name = args.run_name or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    demo_dir = None if args.no_record else os.path.join(args.demo_dir, run_name)
+    rec = EpisodeRecorder(demo_dir)
+    if demo_dir:
+        print(f"[deploy_real] recording -> {demo_dir}", flush=True)
+
+    # ---- MuJoCo passive viewer (mirror only, no physics step) ----
+    viewer = None
+    mirror_data = None
+    if not args.no_render:
+        import mujoco.viewer
+        # Reuse the kinematics module's MjModel/MjData. The viewer reads
+        # data.qpos every sync(); we just write into it from the real
+        # robot's state. Never call mj_step.
+        viewer = mujoco.viewer.launch_passive(kin.model, kin.data)
+        mirror_data = kin.data
+        print("[deploy_real] mirror viewer launched.", flush=True)
+
+    # ---- Calibration: use FK on robot's current pose ----
+    kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
+    rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+    lp_pos, lp_quat, _ = kin.body_pose_b("left_gripper_mount")
+    import torch
+    ctrl.calibrate(
+        right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
+        right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
+    )
+    left_target_pose_held = np.concatenate([lp_pos, lp_quat])
+    print("[deploy_real] calibrated.", flush=True)
+
+    rec.start()
+    print("[deploy_real] running. R-A=recalibrate, R-B=hold, L-Y=ESTOP, R-stick=resume.",
+          flush=True)
+
+    step_idx = 0
+    miss_streak = 0
+    last_logged_mode = None
+    t_loop_target = bridge.dt_policy
+
+    try:
+        while True:
+            t_loop_start = time.time()
+
+            # 1. Read robot state
+            state = bridge.get_state()
+
+            # 2. Mirror viewer — write robot state into MuJoCo qpos for display
+            if mirror_data is not None:
+                # Body joints (BFS -> MJCF qpos)
+                mirror_data.qpos[kin._bfs_to_qpos] = state.joint_pos_bfs
+                mirror_data.qvel[kin._bfs_to_qvel] = state.joint_vel_bfs
+                # Floating base — robot doesn't know world pos, so just
+                # show a fixed identity pose (kinematics already clamps it).
+                mujoco.mj_kinematics(kin.model, mirror_data)
+                viewer.sync()
+
+            # 3. Quest
+            cmd = ctrl.step()
+            if cmd["recalibrate_requested"]:
+                kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
+                rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+                ctrl.calibrate(
+                    right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
+                    right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
+                )
+                print("[deploy_real] recalibrated.", flush=True)
+
+            right_target = np.concatenate([
+                cmd["right_target_pos_b"][0].numpy(),
+                cmd["right_target_quat_b"][0].numpy(),
+            ]).astype(np.float32)
+            grip_right = float(cmd["right_grip"][0])
+
+            # 4. Build obs (pelvis frame). For real robot we have IMU but no
+            # world position — base_quat from IMU is enough for the obs we need.
+            obs = obs_builder.build(
+                joint_pos_bfs=state.joint_pos_bfs,
+                joint_vel_bfs=state.joint_vel_bfs,
+                base_quat_w=state.base_quat_w,
+                base_ang_vel_b=state.base_ang_vel_b,
+                left_target_pose_b=left_target_pose_held,
+                right_target_pose_b=right_target,
+            )
+
+            # 5. Run policy → raw joint targets
+            action = runner.act(obs)
+            policy_targets = runner.action_to_joint_targets(action)
+
+            # 6. Safety filter
+            res = safety.filter(
+                policy_targets_bfs=policy_targets,
+                current_joint_pos_bfs=state.joint_pos_bfs,
+                estop_button=cmd["estop_requested"],
+                hold_button=cmd["paused"],
+                resume_button=cmd["resume_requested"],
+            )
+            joint_targets = res.targets
+            if res.mode != last_logged_mode:
+                print(f"[safety] {res.info}", flush=True)
+                last_logged_mode = res.mode
+
+            # 7. Send to robot
+            bridge.set_body_targets(joint_targets)
+            if res.mode in (SafetyMode.ESTOP_RAMPING, SafetyMode.ESTOP_HELD):
+                bridge.set_gripper_targets(grip_left=0.0, grip_right=0.0)
+            else:
+                bridge.set_gripper_targets(grip_left=0.0, grip_right=grip_right)
+
+            # 8. Record demo (only NORMAL mode)
+            recordable = (res.mode == SafetyMode.NORMAL) and not cmd["paused"]
+            if not args.no_record and recordable:
+                rec.append(
+                    obs=obs,
+                    action=action,
+                    joint_targets=joint_targets,
+                    right_target_pos_b=cmd["right_target_pos_b"][0].numpy(),
+                    right_target_quat_b=cmd["right_target_quat_b"][0].numpy(),
+                    right_grip=np.float32(grip_right),
+                    root_vel_cmd=cmd["root_vel_cmd"][0].numpy(),
+                    pelvis_quat_w=state.base_quat_w,
+                    base_ang_vel_b=state.base_ang_vel_b,
+                    joint_pos_bfs=state.joint_pos_bfs,
+                    joint_vel_bfs=state.joint_vel_bfs,
+                    grip_left_pos=np.float32(state.grip_left_pos),
+                    grip_right_pos=np.float32(state.grip_right_pos),
+                    step_idx=np.int32(step_idx),
+                )
+
+            # 9. Update last_action for next obs
+            obs_builder.update_last_action(action)
+
+            step_idx += 1
+
+            # 10. Pacing + watchdog
+            elapsed = time.time() - t_loop_start
+            if elapsed < t_loop_target:
+                time.sleep(t_loop_target - elapsed)
+                miss_streak = 0
+            elif elapsed > 2.0 * t_loop_target:
+                miss_streak += 1
+                if miss_streak == args.watchdog_miss_threshold:
+                    print(f"[watchdog] {miss_streak} consecutive missed "
+                          f"deadlines (target {t_loop_target*1000:.1f}ms, "
+                          f"last {elapsed*1000:.1f}ms) -> requesting e-stop",
+                          flush=True)
+                    safety.request_estop("watchdog")
+            else:
+                miss_streak = 0
+
+    except KeyboardInterrupt:
+        print("\n[deploy_real] Ctrl+C — flushing demo + safe-coast.", flush=True)
+    finally:
+        flushed = rec.flush()
+        if flushed:
+            print(f"[deploy_real] last episode -> {flushed}", flush=True)
+        try:
+            ctrl.close()
+        except Exception:
+            pass
+        bridge.close()  # publishes damped commands so robot coasts
+        if viewer is not None:
+            viewer.close()
+        print("[deploy_real] done.", flush=True)
+
+
+if __name__ == "__main__":
+    main()

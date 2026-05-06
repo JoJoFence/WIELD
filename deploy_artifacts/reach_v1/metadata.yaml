@@ -1,0 +1,118 @@
+obs_dim: 130
+action_dim: 29
+action_scale: 0.5
+use_default_offset: true
+joint_order_bfs:
+- left_hip_pitch_joint
+- right_hip_pitch_joint
+- waist_yaw_joint
+- left_hip_roll_joint
+- right_hip_roll_joint
+- waist_roll_joint
+- left_hip_yaw_joint
+- right_hip_yaw_joint
+- waist_pitch_joint
+- left_knee_joint
+- right_knee_joint
+- left_shoulder_pitch_joint
+- right_shoulder_pitch_joint
+- left_ankle_pitch_joint
+- right_ankle_pitch_joint
+- left_shoulder_roll_joint
+- right_shoulder_roll_joint
+- left_ankle_roll_joint
+- right_ankle_roll_joint
+- left_shoulder_yaw_joint
+- right_shoulder_yaw_joint
+- left_elbow_joint
+- right_elbow_joint
+- left_wrist_roll_joint
+- right_wrist_roll_joint
+- left_wrist_pitch_joint
+- right_wrist_pitch_joint
+- left_wrist_yaw_joint
+- right_wrist_yaw_joint
+default_joint_pos_bfs:
+- -0.31200000643730164
+- -0.31200000643730164
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.6690000295639038
+- 0.6690000295639038
+- 0.20000000298023224
+- 0.20000000298023224
+- -0.3630000054836273
+- -0.3630000054836273
+- 0.20000000298023224
+- -0.20000000298023224
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.6000000238418579
+- 0.6000000238418579
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+obs_layout:
+- name: joint_pos_rel
+  start: 0
+  end: 29
+- name: joint_vel
+  start: 29
+  end: 58
+- name: base_lin_vel
+  start: 58
+  end: 61
+- name: base_ang_vel
+  start: 61
+  end: 64
+- name: projected_gravity
+  start: 64
+  end: 67
+- name: left_target
+  start: 67
+  end: 74
+- name: right_target
+  start: 74
+  end: 81
+- name: left_ee_pos
+  start: 81
+  end: 84
+- name: left_ee_quat
+  start: 84
+  end: 88
+- name: left_ee_lin_vel
+  start: 88
+  end: 91
+- name: right_ee_pos
+  start: 91
+  end: 94
+- name: right_ee_quat
+  start: 94
+  end: 98
+- name: right_ee_lin_vel
+  start: 98
+  end: 101
+- name: last_action
+  start: 101
+  end: 130
+source_checkpoint: logs/rsl_rl/g1_whole_body_reach/2026-05-02_20-38-47/model_9999.pt
+source_iter: 9999
+exported_at: '2026-05-03T18:15:04'
+policy_arch:
+  obs_dim: 130
+  hidden_dims:
+  - 512
+  - 256
+  - 128
+  action_dim: 29
+  activation: elu

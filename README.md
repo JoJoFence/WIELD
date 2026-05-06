@@ -14,7 +14,7 @@ Scaffold only. Robot asset and package structure are in place; env / rewards
 ## Install
 
 ```bash
-# From g1_whole_body_rl/
+# From WIELD/
 pip install -e .
 ```
 

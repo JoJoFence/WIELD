@@ -40,7 +40,7 @@ parser.add_argument("--task", type=str, default="Isaac-Pickup-G1-WholeBody-v0")
 parser.add_argument("--num_envs", type=int, default=4)
 parser.add_argument(
     "--checkpoint", type=str,
-    default="/home/jonas/g1_env/g1_whole_body_rl/logs/rsl_rl/g1_whole_body_reach/dr_v6_expanded/model_5997.pt",
+    default="/home/jonas/g1_env/WIELD/logs/rsl_rl/g1_whole_body_reach/dr_v6_expanded/model_5997.pt",
     help="Reach policy checkpoint to use as the frozen low-level controller.",
 )
 parser.add_argument("--render", action="store_true", help="Show GUI (default: headless).")

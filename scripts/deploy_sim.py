@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""Closed-loop MuJoCo deploy of the reach policy + Quest 3 teleop.
+
+This is the dress-rehearsal version of the deploy stack — no real robot,
+no IsaacLab. MuJoCo is both the state source and the action sink. Quest
+drives the right-hand pose target and grip. The reach policy (loaded as
+ONNX) outputs body joint targets each step.
+
+Same demo recording format as scripts/quest_play.py — per-episode .npz
+under demos/<run_name>/episode_NNNN.npz.
+
+Episodes:
+    Right B  → end + flush demo, recalibrate, start fresh
+    Right A  → recalibrate Quest references in place
+
+Usage:
+    # Stub Quest, headless, run for 1 episode (sanity check):
+    python scripts/deploy_sim.py --stub --no_render --max_episodes 1
+
+    # Real Quest + GUI:
+    python scripts/deploy_sim.py
+    python scripts/deploy_sim.py --quest_ip 192.168.x.x
+"""
+
+import argparse
+import os
+import sys
+import time
+from datetime import datetime
+
+import numpy as np
+
+sys.stdout.reconfigure(line_buffering=True)
+
+import mujoco
+
+from g1_deploy import ReachPolicyRunner, SafetyController, joint_limits_from_mjcf
+from g1_deploy.kinematics import G1Kinematics, find_default_mjcf
+from g1_deploy.mujoco_sim import G1MujocoSim
+from g1_deploy.obs_builder import ReachObsBuilder
+from g1_teleop import QuestController, QuestControllerCfg
+
+
+def parse_args():
+    p = argparse.ArgumentParser()
+    p.add_argument("--artifacts_dir", type=str, default="deploy_artifacts/reach_v1",
+                   help="Dir containing actor.onnx, normalizer.npz, metadata.yaml.")
+    p.add_argument("--mjcf", type=str, default=None,
+                   help="MJCF path. Default: in-repo G1 model.")
+    p.add_argument("--decimation", type=int, default=4,
+                   help="Physics steps per policy step (default 4 → 50 Hz policy at 200 Hz sim).")
+    p.add_argument("--stub", action="store_true",
+                   help="Use stubbed Quest (no device).")
+    p.add_argument("--quest_ip", type=str, default=None)
+    p.add_argument("--position_scale", type=float, default=1.0)
+    p.add_argument("--episode_length_s", type=float, default=10.0,
+                   help="Auto-end episode after this many seconds.")
+    p.add_argument("--max_episodes", type=int, default=0,
+                   help="Stop after recording this many episodes (0 = run forever).")
+    p.add_argument("--demo_dir", type=str, default="demos")
+    p.add_argument("--run_name", type=str, default=None)
+    p.add_argument("--no_record", action="store_true")
+    p.add_argument("--no_render", action="store_true",
+                   help="Skip the MuJoCo viewer (headless).")
+    p.add_argument("--policy_provider", type=str, default="auto",
+                   choices=["auto", "cpu", "cuda"])
+    # Safety knobs
+    p.add_argument("--max_delta_per_step", type=float, default=0.15,
+                   help="Max joint target change per 20 ms step (rad).")
+    p.add_argument("--safe_range_factor", type=float, default=0.95,
+                   help="Shrink each joint's safe range to this fraction of MJCF jnt_range.")
+    p.add_argument("--estop_ramp_s", type=float, default=3.0,
+                   help="Seconds to ramp from current pose to default on hard e-stop.")
+    p.add_argument("--watchdog_miss_threshold", type=int, default=10,
+                   help="Trigger e-stop after this many consecutive missed step deadlines.")
+    return p.parse_args()
+
+
+# --- Quaternion helpers (numpy, wxyz) ------------------------------------
+
+def _quat_mul(q1, q2):
+    w1, x1, y1, z1 = q1
+    w2, x2, y2, z2 = q2
+    return np.array([
+        w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+        w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+        w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+        w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+    ], dtype=q1.dtype)
+
+
+def _quat_conj(q):
+    return np.array([q[0], -q[1], -q[2], -q[3]], dtype=q.dtype)
+
+
+def _world_to_base_pose(pos_w, quat_w, base_pos_w, base_quat_w):
+    """Transform pose from world to base frame."""
+    qc = _quat_conj(base_quat_w)
+    delta = pos_w - base_pos_w
+    # Rotate delta by qc: pos_b = qc * (0, delta) * q
+    # Easier: use the explicit formula
+    w, x, y, z = qc
+    dx, dy, dz = delta
+    # qc * (0, delta)
+    tw = -x * dx - y * dy - z * dz
+    tx = w * dx + y * dz - z * dy
+    ty = w * dy + z * dx - x * dz
+    tz = w * dz + x * dy - y * dx
+    # ... * q (which is conj of qc)
+    qw, qx, qy, qz = base_quat_w
+    rx = tw * qx + tx * qw + ty * qz - tz * qy
+    ry = tw * qy - tx * qz + ty * qw + tz * qx
+    rz = tw * qz + tx * qy - ty * qx + tz * qw
+    pos_b = np.array([rx, ry, rz], dtype=pos_w.dtype)
+    quat_b = _quat_mul(qc, quat_w)
+    return pos_b, quat_b
+
+
+# --- Episode recorder (clone of quest_play's, separate so deploy_sim has
+# no IsaacLab dep) ---------------------------------------------------------
+
+class EpisodeRecorder:
+    def __init__(self, out_dir):
+        self.out_dir = out_dir
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        self.buffers = {}
+        self.episode_idx = 0
+
+    def start(self):
+        self.buffers = {}
+
+    def append(self, **kwargs):
+        for k, v in kwargs.items():
+            if hasattr(v, "detach"):
+                v = v.detach().cpu().numpy()
+            self.buffers.setdefault(k, []).append(np.asarray(v))
+
+    def flush(self):
+        if not self.out_dir or not self.buffers:
+            return None
+        steps = len(next(iter(self.buffers.values())))
+        if steps < 5:
+            return None
+        path = os.path.join(self.out_dir, f"episode_{self.episode_idx:04d}.npz")
+        arrays = {k: np.stack(v, axis=0) for k, v in self.buffers.items()}
+        np.savez_compressed(path, **arrays)
+        self.episode_idx += 1
+        return f"{path}  ({steps} steps)"
+
+
+def _resolve_providers(arg):
+    import onnxruntime as ort
+    available = ort.get_available_providers()
+    if arg == "cpu":
+        return ["CPUExecutionProvider"]
+    if arg == "cuda":
+        if "CUDAExecutionProvider" not in available:
+            print("[deploy_sim] CUDA EP not available; falling back to CPU.", flush=True)
+            return ["CPUExecutionProvider"]
+        return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    return None  # let runner pick
+
+
+def main():
+    args = parse_args()
+    mjcf = args.mjcf or find_default_mjcf()
+
+    # ---- Load policy + kinematics + sim + obs ----
+    runner = ReachPolicyRunner.from_dir(
+        args.artifacts_dir, providers=_resolve_providers(args.policy_provider)
+    )
+    print(f"[deploy_sim] policy: {args.artifacts_dir}", flush=True)
+    print(f"[deploy_sim] MJCF:   {mjcf}", flush=True)
+
+    sim = G1MujocoSim(
+        mjcf_path=mjcf,
+        joint_order_bfs=runner.joint_order_bfs,
+        default_joint_pos_bfs=runner.default_joint_pos,
+        decimation=args.decimation,
+    )
+    kin = G1Kinematics(mjcf, joint_order_bfs=runner.joint_order_bfs)
+    obs_builder = ReachObsBuilder(
+        kinematics=kin,
+        default_joint_pos_bfs=runner.default_joint_pos,
+        action_dim=runner.action_dim,
+    )
+
+    # ---- Quest controller ----
+    quest_cfg = QuestControllerCfg(
+        stub=args.stub,
+        ip_address=args.quest_ip,
+        position_scale=args.position_scale,
+        use_right=True,
+        use_left=False,
+    )
+    ctrl = QuestController(quest_cfg, num_envs=1, device="cpu")
+
+    # ---- Safety filter ----
+    lo, hi = joint_limits_from_mjcf(sim.model, runner.joint_order_bfs)
+    safety = SafetyController(
+        default_joint_pos_bfs=runner.default_joint_pos,
+        joint_lower_limits_bfs=lo,
+        joint_upper_limits_bfs=hi,
+        max_delta_per_step=args.max_delta_per_step,
+        safe_range_factor=args.safe_range_factor,
+        estop_ramp_seconds=args.estop_ramp_s,
+        control_dt=sim.dt_policy,
+    )
+
+    # ---- Demo recording ----
+    run_name = args.run_name or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    demo_dir = None if args.no_record else os.path.join(args.demo_dir, run_name)
+    rec = EpisodeRecorder(demo_dir)
+    if demo_dir:
+        print(f"[deploy_sim] recording -> {demo_dir}", flush=True)
+
+    # ---- Optional MuJoCo viewer ----
+    viewer = None
+    if not args.no_render:
+        import mujoco.viewer
+        viewer = mujoco.viewer.launch_passive(sim.model, sim.data)
+        print("[deploy_sim] viewer launched.", flush=True)
+
+    # ---- Reset + initial calibration ----
+    sim.reset()
+    state = sim.get_state()
+    safety.seed(state.joint_pos_bfs)
+    # Use FK to get current palm poses for calibration (in pelvis frame).
+    kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
+    rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+    lp_pos, lp_quat, _ = kin.body_pose_b("left_gripper_mount")
+    import torch
+    ctrl.calibrate(
+        right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
+        right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
+    )
+    # Hold left palm at its reset pose (pelvis frame, 7-D).
+    left_target_pose_held = np.concatenate([lp_pos, lp_quat])
+    print("[deploy_sim] calibrated.", flush=True)
+
+    rec.start()
+    print("[deploy_sim] running. R-A=recalibrate, R-B=hold, L-Y=ESTOP, R-stick=resume.",
+          flush=True)
+
+    episodes_done = 0
+    step_idx = 0
+    ep_step = 0
+    t_loop_target = sim.dt_policy  # 0.02 s
+    miss_streak = 0
+    last_logged_mode = None
+
+    try:
+        while True:
+            t_loop_start = time.time()
+
+            # 1. Read sim state
+            state = sim.get_state()
+
+            # 2. Quest -> command
+            cmd = ctrl.step()
+            if cmd["recalibrate_requested"]:
+                # Re-anchor at current palm pose
+                kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
+                rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+                ctrl.calibrate(
+                    right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
+                    right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
+                )
+                print("[deploy_sim] recalibrated.", flush=True)
+
+            right_target = np.concatenate([
+                cmd["right_target_pos_b"][0].numpy(),
+                cmd["right_target_quat_b"][0].numpy(),
+            ]).astype(np.float32)
+            grip_right = float(cmd["right_grip"][0])
+
+            # 3. Build obs
+            obs = obs_builder.build(
+                joint_pos_bfs=state.joint_pos_bfs,
+                joint_vel_bfs=state.joint_vel_bfs,
+                base_quat_w=state.base_quat_w,
+                base_ang_vel_b=state.base_ang_vel_b,
+                left_target_pose_b=left_target_pose_held,
+                right_target_pose_b=right_target,
+            )
+
+            # 4. Run policy -> body action -> raw joint targets
+            action = runner.act(obs)
+            policy_targets = runner.action_to_joint_targets(action)
+
+            # 5. Safety filter (clip + rate limit + HOLD/ESTOP)
+            res = safety.filter(
+                policy_targets_bfs=policy_targets,
+                current_joint_pos_bfs=state.joint_pos_bfs,
+                estop_button=cmd["estop_requested"],
+                hold_button=cmd["paused"],
+                resume_button=cmd["resume_requested"],
+            )
+            joint_targets = res.targets
+            if res.mode != last_logged_mode:
+                print(f"[safety] {res.info}", flush=True)
+                last_logged_mode = res.mode
+
+            # 6. Send to sim
+            sim.set_body_targets(joint_targets)
+            # Gripper: also force-open during e-stop to release any held object.
+            from g1_deploy import SafetyMode  # local import to avoid top-of-file noise
+            if res.mode in (SafetyMode.ESTOP_RAMPING, SafetyMode.ESTOP_HELD):
+                sim.set_gripper_targets(grip_left=0.0, grip_right=0.0)
+            else:
+                sim.set_gripper_targets(grip_left=0.0, grip_right=grip_right)
+
+            # 7. Record demo step (only when in NORMAL — paused / e-stop
+            # frames aren't useful imitation data).
+            from g1_deploy import SafetyMode
+            recordable = (res.mode == SafetyMode.NORMAL) and (not cmd["paused"])
+            if not args.no_record and recordable:
+                rec.append(
+                    obs=obs,
+                    action=action,
+                    joint_targets=joint_targets,
+                    right_target_pos_b=cmd["right_target_pos_b"][0].numpy(),
+                    right_target_quat_b=cmd["right_target_quat_b"][0].numpy(),
+                    right_grip=np.float32(grip_right),
+                    root_vel_cmd=cmd["root_vel_cmd"][0].numpy(),
+                    pelvis_pos_w=state.base_pos_w,
+                    pelvis_quat_w=state.base_quat_w,
+                    joint_pos_bfs=state.joint_pos_bfs,
+                    joint_vel_bfs=state.joint_vel_bfs,
+                    grip_left_pos=np.float32(state.grip_left_pos),
+                    grip_right_pos=np.float32(state.grip_right_pos),
+                    step_idx=np.int32(step_idx),
+                )
+
+            # 7. Step physics
+            sim.step()
+
+            # 8. Update last action for next obs
+            obs_builder.update_last_action(action)
+
+            # 9. Viewer
+            if viewer is not None:
+                viewer.sync()
+
+            # 10. Episode end check
+            ep_step += 1
+            ep_t = ep_step * sim.dt_policy
+            end_episode = (
+                cmd["paused"]  # B button held
+                or ep_t >= args.episode_length_s
+                or state.base_pos_w[2] < 0.4  # robot fell
+            )
+            if end_episode:
+                flushed = rec.flush()
+                episodes_done += 1
+                why = "B" if cmd["paused"] else ("fell" if state.base_pos_w[2] < 0.4 else "timeout")
+                if flushed:
+                    print(f"[deploy_sim] episode {episodes_done} done ({why}) -> {flushed}", flush=True)
+                else:
+                    print(f"[deploy_sim] episode {episodes_done} done ({why}, skipped)", flush=True)
+
+                sim.reset()
+                state = sim.get_state()
+                kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
+                rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+                lp_pos, lp_quat, _ = kin.body_pose_b("left_gripper_mount")
+                ctrl.calibrate(
+                    right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
+                    right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
+                )
+                left_target_pose_held = np.concatenate([lp_pos, lp_quat])
+                rec.start()
+                ep_step = 0
+
+                if args.max_episodes and episodes_done >= args.max_episodes:
+                    print(f"[deploy_sim] reached --max_episodes={args.max_episodes}", flush=True)
+                    break
+
+            step_idx += 1
+
+            # Pacing — only sleep if we're ahead. If we're behind, count it
+            # as a missed deadline; after N consecutive misses, watchdog
+            # triggers e-stop.
+            elapsed = time.time() - t_loop_start
+            if elapsed < t_loop_target:
+                time.sleep(t_loop_target - elapsed)
+                miss_streak = 0
+            elif elapsed > 2.0 * t_loop_target:
+                miss_streak += 1
+                if miss_streak == args.watchdog_miss_threshold:
+                    print(f"[watchdog] {miss_streak} consecutive missed deadlines "
+                          f"(target {t_loop_target*1000:.1f}ms, last {elapsed*1000:.1f}ms) "
+                          f"-> requesting e-stop", flush=True)
+                    safety.request_estop("watchdog")
+            else:
+                miss_streak = 0
+    finally:
+        ctrl.close()
+        if viewer is not None:
+            viewer.close()
+
+
+if __name__ == "__main__":
+    main()
