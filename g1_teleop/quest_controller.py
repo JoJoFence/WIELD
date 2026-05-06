@@ -282,14 +282,22 @@ class QuestController:
         if frame.button_RJ:
             self._paused = False
 
-        # Update each side
+        # Freeze target poses upstream when the operator isn't actively
+        # engaged. Critical: we DO NOT freeze joint targets — the policy
+        # still runs every step on the (now stationary) target, keeping
+        # the robot's active balance intact. Freezing joint targets
+        # downstream would let the soft-gain humanoid collapse statically.
+        freeze_targets = self._paused or (not engaged)
+
         right_pos, right_quat, right_grip = self._update_side(
             self._right, frame.right_pose,
             grip=frame.right_trigger if self.cfg.grip_source == "trigger" else frame.right_grip,
+            freeze=freeze_targets,
         )
         left_pos, left_quat, left_grip = self._update_side(
             self._left, frame.left_pose,
             grip=frame.left_trigger if self.cfg.grip_source == "trigger" else frame.left_grip,
+            freeze=freeze_targets,
         )
 
         # Joystick → root velocity command (vx, vy, yaw). Linear-only for
@@ -330,12 +338,15 @@ class QuestController:
         side: _SideState,
         quest_pose: Optional[np.ndarray],
         grip: float,
+        freeze: bool = False,
     ) -> tuple[np.ndarray, np.ndarray, float]:
         """Return (target_pos_b, target_quat_b, grip) for one side.
 
         If the side is disabled or not yet calibrated, returns the last
-        target (or zero pose if never set). If tracking is lost (no
-        quest_pose), holds the last target.
+        target (or zero pose if never set). If `freeze` (deadman released
+        or paused) or tracking is lost, holds the last target — but the
+        deploy loop continues to call the policy each step so the robot
+        keeps active-balancing.
         """
         # Disabled or no calibration: emit a sentinel pose.
         if not side.enabled or not side.is_calibrated():
@@ -347,8 +358,10 @@ class QuestController:
                 0.0,
             )
 
-        # Tracking lost or paused: hold last target.
-        if quest_pose is None or self._paused:
+        # Frozen (deadman released / paused) or tracking lost: hold last
+        # target. Grip ALSO holds at last value — releasing the deadman
+        # shouldn't suddenly drop a held object.
+        if quest_pose is None or freeze:
             return side.last_target_pos_b.copy(), side.last_target_quat_b.copy(), side.last_grip
 
         # Decompose current pose, compute deltas in Quest frame, transform

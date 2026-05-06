@@ -325,17 +325,18 @@ def main():
             action = runner.act(obs)
             policy_targets = runner.action_to_joint_targets(action)
 
-            # 5. Safety filter (clip + rate limit + HOLD/ESTOP).
-            # Deadman: when the operator releases the right grip side-button
-            # (engaged=False), force HOLD. This is what stops the robot
-            # chasing the controller when it's set down.
-            hold_for_safety = cmd["paused"] or (not cmd["engaged"])
+            # 5. Safety filter (clip + rate limit + ESTOP). We do NOT use
+            # SafetyController's HOLD path — that would freeze joint targets
+            # and the soft-gain humanoid would collapse without active
+            # policy compensation. Instead, "hold" is implemented upstream
+            # in QuestController (deadman release / B button freezes the
+            # *target pose* but the policy still runs every step).
             res = safety.filter(
                 policy_targets_bfs=policy_targets,
                 current_joint_pos_bfs=state.joint_pos_bfs,
                 estop_button=cmd["estop_requested"],
-                hold_button=hold_for_safety,
-                resume_button=cmd["resume_requested"] or cmd["engaged"],
+                hold_button=False,
+                resume_button=cmd["resume_requested"],
             )
             joint_targets = res.targets
             if res.mode != last_logged_mode:

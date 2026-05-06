@@ -305,16 +305,17 @@ def main():
             action = runner.act(obs)
             policy_targets = runner.action_to_joint_targets(action)
 
-            # 6. Safety filter. Deadman: release of right grip side-button
-            # forces HOLD so the robot freezes when the operator sets the
-            # controller down.
-            hold_for_safety = cmd["paused"] or (not cmd["engaged"])
+            # 6. Safety filter (clip + rate limit + ESTOP). Deadman/HOLD
+            # logic is upstream in QuestController — it freezes the target
+            # pose, not the joint targets, so the policy keeps actively
+            # balancing. Don't use SafetyController.HOLD here for the same
+            # reason as deploy_sim.
             res = safety.filter(
                 policy_targets_bfs=policy_targets,
                 current_joint_pos_bfs=state.joint_pos_bfs,
                 estop_button=cmd["estop_requested"],
-                hold_button=hold_for_safety,
-                resume_button=cmd["resume_requested"] or cmd["engaged"],
+                hold_button=False,
+                resume_button=cmd["resume_requested"],
             )
             joint_targets = res.targets
             if res.mode != last_logged_mode:
