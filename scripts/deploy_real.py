@@ -178,12 +178,14 @@ def main():
     )
 
     # ---- Quest ----
+    deadman_threshold = 0.0 if args.stub else 0.5
     quest_cfg = QuestControllerCfg(
         stub=args.stub,
         ip_address=args.quest_ip,
         position_scale=args.position_scale,
         use_right=True,
         use_left=False,
+        deadman_threshold=deadman_threshold,
     )
     ctrl = QuestController(quest_cfg, num_envs=1, device="cpu")
 
@@ -303,13 +305,16 @@ def main():
             action = runner.act(obs)
             policy_targets = runner.action_to_joint_targets(action)
 
-            # 6. Safety filter
+            # 6. Safety filter. Deadman: release of right grip side-button
+            # forces HOLD so the robot freezes when the operator sets the
+            # controller down.
+            hold_for_safety = cmd["paused"] or (not cmd["engaged"])
             res = safety.filter(
                 policy_targets_bfs=policy_targets,
                 current_joint_pos_bfs=state.joint_pos_bfs,
                 estop_button=cmd["estop_requested"],
-                hold_button=cmd["paused"],
-                resume_button=cmd["resume_requested"],
+                hold_button=hold_for_safety,
+                resume_button=cmd["resume_requested"] or cmd["engaged"],
             )
             joint_targets = res.targets
             if res.mode != last_logged_mode:

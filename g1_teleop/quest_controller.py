@@ -20,9 +20,14 @@ Trigger acts as the grip command (analog 0..1). Joysticks reserved for the
 future locomotion command (vx, vy, yaw_rate); no effect today.
 
 Buttons:
+    R-grip (side button, middle finger)
+                 — DEADMAN. Hold to engage teleop; release to freeze the
+                   robot at its last-safe target. Setting the controller
+                   down naturally releases this — the robot stops chasing.
+    R-trigger    — gripper open/close (analog 0..1, 1 = closed)
     A (right)    — recalibrate (recapture references at current pose)
-    B (right)    — pause command emission (target latched at last value)
-    R-stick prs  — resume from pause
+    B (right)    — soft hold (target latched at last value, until R-stick)
+    R-stick prs  — resume from soft hold
     Y (left)     — HARD E-STOP. Caller is expected to read `estop_requested`
                    and route the robot through a safe-return-to-default
                    state machine (see g1_deploy/safety.py).
@@ -79,6 +84,17 @@ class QuestControllerCfg:
     grip_source: str = "trigger"
     """Which Quest analog signal becomes the grip command — 'trigger'
     (preferred for finray pinch) or 'grip' (the side button)."""
+
+    deadman_threshold: float = 0.5
+    """Right-grip side-button must exceed this to engage teleop. When the
+    operator releases the side-button (e.g., setting the controller down),
+    the controller emits 'engaged=False' and the deploy loop holds the
+    last-safe target. This prevents the robot from chasing the controller
+    when it's set down or the operator's hand drifts.
+
+    Set to 0.0 to disable the deadman (always engaged) — only do this if
+    you're aware that releasing the controller will cause the robot to
+    track the controller's resting pose."""
 
 
 # ---------- Quaternion helpers (numpy, all wxyz) ----------
@@ -239,6 +255,9 @@ class QuestController:
                                   policy consumes it
         Plus:
             paused: bool                  — soft hold (B latches; R-stick clears)
+            engaged: bool                 — DEADMAN: True when right grip
+                                            side-button > threshold. When False
+                                            the deploy loop should hold last-safe.
             recalibrate_requested: bool   — caller should call calibrate
             estop_requested: bool         — operator demands HARD e-stop;
                                             caller routes through SafetyController
@@ -250,6 +269,11 @@ class QuestController:
         # Button handling
         recalibrate = bool(frame.button_A)
         estop_requested = bool(frame.button_Y)
+        # Deadman engage: right grip side-button (analog 0..1) over threshold.
+        # When False, the deploy loop is expected to hold last-safe target.
+        # Use >= so that threshold=0 means "always engaged" (the standard
+        # way to disable the deadman, e.g., for stub testing).
+        engaged = bool(frame.right_grip >= self.cfg.deadman_threshold)
         if frame.button_B:
             self._paused = True
         # Right joystick press = resume from soft pause. Does NOT clear an
@@ -293,6 +317,7 @@ class QuestController:
             "left_grip": _t(np.array([left_grip], dtype=np.float32), ()).expand(N).clone(),
             "root_vel_cmd": _t(root_vel, (3,)),
             "paused": self._paused,
+            "engaged": engaged,
             "recalibrate_requested": recalibrate,
             "estop_requested": estop_requested,
             "resume_requested": bool(frame.button_RJ),

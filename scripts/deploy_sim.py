@@ -187,12 +187,17 @@ def main():
     )
 
     # ---- Quest controller ----
+    # Stub mode emits zero analog inputs, which would mean the deadman is
+    # never engaged and the robot stays in HOLD. Bypass deadman for stub
+    # testing so the pipeline runs end-to-end.
+    deadman_threshold = 0.0 if args.stub else 0.5
     quest_cfg = QuestControllerCfg(
         stub=args.stub,
         ip_address=args.quest_ip,
         position_scale=args.position_scale,
         use_right=True,
         use_left=False,
+        deadman_threshold=deadman_threshold,
     )
     ctrl = QuestController(quest_cfg, num_envs=1, device="cpu")
     if args.stub:
@@ -297,11 +302,10 @@ def main():
 
             # Diagnostic: shows whether Quest motion is reaching the policy.
             if step_idx % DIAG_LOG_EVERY == 0:
-                rp_w = state.base_pos_w + np.array([0, 0, 0])  # placeholder;
-                # we only log the pelvis-frame target for clarity
                 cur_palm_pos_b, _, _ = kin.body_pose_b("right_gripper_mount")
                 err = np.linalg.norm(right_target[:3] - cur_palm_pos_b)
-                print(f"[diag] t={step_idx*0.02:5.1f}s  "
+                eng = "ENG" if cmd["engaged"] else "---"
+                print(f"[diag] t={step_idx*0.02:5.1f}s  [{eng}]  "
                       f"right_target_b={right_target[:3].round(3)}  "
                       f"current_palm_b={cur_palm_pos_b.round(3)}  "
                       f"|err|={err:.3f}m  grip={grip_right:.2f}",
@@ -321,13 +325,17 @@ def main():
             action = runner.act(obs)
             policy_targets = runner.action_to_joint_targets(action)
 
-            # 5. Safety filter (clip + rate limit + HOLD/ESTOP)
+            # 5. Safety filter (clip + rate limit + HOLD/ESTOP).
+            # Deadman: when the operator releases the right grip side-button
+            # (engaged=False), force HOLD. This is what stops the robot
+            # chasing the controller when it's set down.
+            hold_for_safety = cmd["paused"] or (not cmd["engaged"])
             res = safety.filter(
                 policy_targets_bfs=policy_targets,
                 current_joint_pos_bfs=state.joint_pos_bfs,
                 estop_button=cmd["estop_requested"],
-                hold_button=cmd["paused"],
-                resume_button=cmd["resume_requested"],
+                hold_button=hold_for_safety,
+                resume_button=cmd["resume_requested"] or cmd["engaged"],
             )
             joint_targets = res.targets
             if res.mode != last_logged_mode:
