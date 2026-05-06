@@ -195,6 +195,14 @@ def main():
         use_left=False,
     )
     ctrl = QuestController(quest_cfg, num_envs=1, device="cpu")
+    if args.stub:
+        print("[deploy_sim] WARNING: --stub is set; Quest input is no-op. "
+              "Robot will hold its calibration pose and not respond to motion.",
+              flush=True)
+    else:
+        print(f"[deploy_sim] Quest mode: live (ip={args.quest_ip or 'USB'}). "
+              "If pose targets don't change below, check `quest_test.py` first.",
+              flush=True)
 
     # ---- Safety filter ----
     lo, hi = joint_limits_from_mjcf(sim.model, runner.joint_order_bfs)
@@ -235,6 +243,14 @@ def main():
         right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
         right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
     )
+    # Sanity: did calibration actually take? (Will be False if Quest tracking
+    # was lost at the moment of calibrate() — silent failure mode.)
+    if not args.stub and not ctrl._right.is_calibrated():
+        print("[deploy_sim] WARNING: right Quest controller was NOT tracked "
+              "at calibration time. Right hand will hold sentinel zero pose. "
+              "Re-launch with the controller awake + visible to the headset, "
+              "or press Right A to recalibrate once tracking is back.",
+              flush=True)
     # Hold left palm at its reset pose (pelvis frame, 7-D).
     left_target_pose_held = np.concatenate([lp_pos, lp_quat])
     print("[deploy_sim] calibrated.", flush=True)
@@ -249,6 +265,10 @@ def main():
     t_loop_target = sim.dt_policy  # 0.02 s
     miss_streak = 0
     last_logged_mode = None
+    # Diagnostic: log right_target every ~1 s so the operator can see whether
+    # Quest motion is reaching the env. If this stays constant while the user
+    # waves the controller around, the upstream issue is in OculusInterface.
+    DIAG_LOG_EVERY = 50  # 50 steps * 20 ms = 1 s
 
     try:
         while True:
@@ -274,6 +294,18 @@ def main():
                 cmd["right_target_quat_b"][0].numpy(),
             ]).astype(np.float32)
             grip_right = float(cmd["right_grip"][0])
+
+            # Diagnostic: shows whether Quest motion is reaching the policy.
+            if step_idx % DIAG_LOG_EVERY == 0:
+                rp_w = state.base_pos_w + np.array([0, 0, 0])  # placeholder;
+                # we only log the pelvis-frame target for clarity
+                cur_palm_pos_b, _, _ = kin.body_pose_b("right_gripper_mount")
+                err = np.linalg.norm(right_target[:3] - cur_palm_pos_b)
+                print(f"[diag] t={step_idx*0.02:5.1f}s  "
+                      f"right_target_b={right_target[:3].round(3)}  "
+                      f"current_palm_b={cur_palm_pos_b.round(3)}  "
+                      f"|err|={err:.3f}m  grip={grip_right:.2f}",
+                      flush=True)
 
             # 3. Build obs
             obs = obs_builder.build(
