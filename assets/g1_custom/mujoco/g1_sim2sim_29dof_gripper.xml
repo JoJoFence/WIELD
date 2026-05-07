@@ -537,7 +537,7 @@
         rgba="1 1 1 1" contype="1" conaffinity="1" condim="6" friction="2.5 0.2 0.02"/>
     </body>
 
-    <body name="left_table" pos="-0.10 1.00 0.36" euler="0 0 1.57079632679">
+    <body name="left_table" pos="0.50 0.00 0.36">
       <geom name="left_table_top" type="box" size="0.30 0.45 0.03" pos="0 0 0.36"
         rgba="0.52 0.35 0.22 1" friction="2.5 0.2 0.02"/>
       <geom name="left_table_leg_fl" type="box" size="0.03 0.03 0.36" pos="0.24 0.39 0"
@@ -550,7 +550,7 @@
         rgba="0.40 0.26 0.16 1"/>
     </body>
 
-    <body name="right_shelf" pos="1.30 0.00 0" euler="0 0 1.57079632679">
+    <body name="right_shelf" pos="5.0 5.0 0" euler="0 0 1.57079632679">
       <geom name="right_shelf_upper" type="box" size="0.35 0.23 0.02" pos="0 0 0.94"
         rgba="0.52 0.35 0.22 1" friction="2.5 0.2 0.02"/>
       <geom name="right_shelf_lower" type="box" size="0.35 0.23 0.02" pos="0 0 0.54"
@@ -565,31 +565,31 @@
         rgba="0.40 0.26 0.16 1"/>
     </body>
 
-    <body name="block" pos="-0.15 -0.80 0.80">
+    <body name="block" pos="0.30 -0.12 0.85">
       <freejoint/>
       <inertial pos="0 0 0" mass="0.1" diaginertia="3.5416666666666666e-04 3.5416666666666666e-04 4.1666666666666664e-05"/>
       <geom name="block_geom" type="box" size="0.020 0.020 0.1" rgba="1 0 0 1" condim="6" contype="1" conaffinity="1" friction="20.0 0.2 0.02"/>
     </body>
 
-    <body name="block1" pos="0.15 -0.80 0.80">
+    <body name="block1" pos="0.30 0.12 0.85">
       <freejoint/>
       <inertial pos="0 0 0" mass="0.1" diaginertia="3.5416666666666666e-04 3.5416666666666666e-04 4.1666666666666664e-05"/>
       <geom name="block1_geom" type="box" size="0.020 0.020 0.1" rgba="0.0 0.8 0.95 1" condim="6" contype="1" conaffinity="1" friction="20.0 0.2 0.02"/>
     </body>
 
-    <body name="shelf_block_upper" pos="1.30 0.00 1.05">
+    <body name="shelf_block_upper" pos="3.0 3.0 0.95">
       <freejoint/>
       <inertial pos="0 0 0" mass="0.1" diaginertia="3.5416666666666666e-04 3.5416666666666666e-04 4.1666666666666664e-05"/>
       <geom name="shelf_block_upper_geom" type="box" size="0.020 0.020 0.1" rgba="0.95 0.1 0.7 1" condim="6" contype="1" conaffinity="1" friction="20.0 0.2 0.02"/>
     </body>
 
-    <body name="shelf_block_lower" pos="1.10 0.00 0.75">
+    <body name="shelf_block_lower" pos="3.0 3.0 0.55">
       <freejoint/>
       <inertial pos="0 0 0" mass="0.1" diaginertia="3.5416666666666666e-04 3.5416666666666666e-04 4.1666666666666664e-05"/>
       <geom name="shelf_block_lower_geom" type="box" size="0.020 0.020 0.1" rgba="0.05 0.25 0.95 1" condim="6" contype="1" conaffinity="1" friction="20.0 0.2 0.02"/>
     </body>
 
-    <body name="table_box" pos="-0.10 0.80 0.87">
+    <body name="table_box" pos="3.0 -3.0 0.87">
       <freejoint/>
       <inertial pos="0 0 0" mass="0.2" diaginertia="0.0013333333333333335 0.0013333333333333335 0.0013333333333333335"/>
       <geom name="table_box_geom" type="box" size="0.1 0.1 0.1"
@@ -603,6 +603,6 @@
 
   <keyframe>
     <key name="home"
-      qpos="0 0 1.0 1 0 0 0 -0.2 0 0 0.4 -0.2 0 -0.2 0 0 0.4 -0.2 0 0 0 0 0 0.4 0 1.2 0 0 0 0 -0.4 0 1.2 0 0 0 0 0 0 0 -0.15 -0.80 0.80 1 0 0 0 0.15 -0.80 0.80 1 0 0 0 0.60 0.00 0.95 1 0 0 0 0.60 0.00 0.55 1 0 0 0 -0.10 0.80 0.87 1 0 0 0" />
+      qpos="0 0 1.0 1 0 0 0 -0.2 0 0 0.4 -0.2 0 -0.2 0 0 0.4 -0.2 0 0 0 0 0 0.4 0 1.2 0 0 0 0 -0.4 0 1.2 0 0 0 0 0 0 0 0.30 -0.12 0.85 1 0 0 0 0.30 0.12 0.85 1 0 0 0 3.0 3.0 0.95 1 0 0 0 3.0 3.0 0.55 1 0 0 0 3.0 -3.0 0.87 1 0 0 0" />
   </keyframe>
 </mujoco>

@@ -160,6 +160,21 @@ class QuestControllerCfg:
     each step. Catches Quest quat-sign flips that survive the upstream
     sign-canonicalization."""
 
+    recenter_steps: int = 75
+    """Number of policy steps over which the right-palm target lerps
+    from its pre-calibration value to safe-neutral after the operator
+    presses A. 75 * 20 ms = 1.5 s — slow enough to be visually clear
+    that the robot is "going home", fast enough not to feel laggy.
+    During this window Quest motion is ignored; normal teleop resumes
+    once the ramp completes."""
+
+    stale_warn_steps: int = 200
+    """Print a warning if the raw Quest right-controller position
+    hasn't changed by more than 1 mm in this many consecutive steps
+    (200 * 20 ms = 4 s). Indicates the oculus_reader companion APK or
+    ADB connection has stalled — most common cause when teleop "stops
+    responding" after a long session."""
+
 
 # ---------- Quaternion helpers (numpy, all wxyz) ----------
 
@@ -238,6 +253,19 @@ class _SideState:
     # same physical orientation as q vs. -q, which produces a wildly
     # different numerical delta if not handled.
     last_raw_quest_quat: Optional[np.ndarray] = None
+    # Last raw Quest position. Used both for shortcutting the FK on
+    # tracking-loss frames and for the stale-data watchdog.
+    last_raw_quest_pos: Optional[np.ndarray] = None
+    # Watchdog: how many consecutive frames the raw Quest pos has been
+    # within 1 mm of the previous reading. When this exceeds
+    # cfg.stale_warn_steps we print a warning.
+    stale_counter: int = 0
+    # Recenter ramp state (set by calibrate()). When > 0, _update_side
+    # lerps target from recenter_start_* toward ref_palm_* over this
+    # many steps and ignores Quest motion in the meantime.
+    recenter_steps_remaining: int = 0
+    recenter_start_pos_b: Optional[np.ndarray] = None
+    recenter_start_quat_b: Optional[np.ndarray] = None
 
     def is_calibrated(self) -> bool:
         return self.ref_quest_pos is not None and self.ref_palm_pos_b is not None
@@ -330,23 +358,45 @@ class QuestController:
         """
         frame = self._oculus.poll()
 
+        def _setup_recenter(side, new_ref_pos, new_ref_quat):
+            """Set up a time-controlled lerp from current target to the new ref.
+
+            We do NOT overwrite last_target_pos/quat here — the lerp uses
+            its own start_pos/quat, captured from whatever the side was
+            already commanding. After the ramp, normal teleop math takes
+            over from the new reference.
+            """
+            if side.last_target_pos_b is None:
+                # First calibration — no previous target to ramp from.
+                # Start the recenter at the new ref, ramp is a no-op.
+                side.recenter_start_pos_b = new_ref_pos.copy()
+                side.recenter_start_quat_b = new_ref_quat.copy()
+                side.last_target_pos_b = new_ref_pos.copy()
+                side.last_target_quat_b = new_ref_quat.copy()
+            else:
+                side.recenter_start_pos_b = side.last_target_pos_b.copy()
+                side.recenter_start_quat_b = side.last_target_quat_b.copy()
+            side.recenter_steps_remaining = self.cfg.recenter_steps
+
         if self._right.enabled and frame.right_pose is not None and right_palm_pos_b is not None:
             r_pos, r_quat = _quest_pose_to_pos_quat(frame.right_pose)
             self._right.ref_quest_pos = r_pos
             self._right.ref_quest_quat = r_quat
-            self._right.ref_palm_pos_b = right_palm_pos_b[0].detach().cpu().numpy().astype(np.float32)
-            self._right.ref_palm_quat_b = right_palm_quat_b[0].detach().cpu().numpy().astype(np.float32)
-            self._right.last_target_pos_b = self._right.ref_palm_pos_b.copy()
-            self._right.last_target_quat_b = self._right.ref_palm_quat_b.copy()
+            new_ref_pos = right_palm_pos_b[0].detach().cpu().numpy().astype(np.float32)
+            new_ref_quat = right_palm_quat_b[0].detach().cpu().numpy().astype(np.float32)
+            self._right.ref_palm_pos_b = new_ref_pos
+            self._right.ref_palm_quat_b = new_ref_quat
+            _setup_recenter(self._right, new_ref_pos, new_ref_quat)
 
         if self._left.enabled and frame.left_pose is not None and left_palm_pos_b is not None:
             l_pos, l_quat = _quest_pose_to_pos_quat(frame.left_pose)
             self._left.ref_quest_pos = l_pos
             self._left.ref_quest_quat = l_quat
-            self._left.ref_palm_pos_b = left_palm_pos_b[0].detach().cpu().numpy().astype(np.float32)
-            self._left.ref_palm_quat_b = left_palm_quat_b[0].detach().cpu().numpy().astype(np.float32)
-            self._left.last_target_pos_b = self._left.ref_palm_pos_b.copy()
-            self._left.last_target_quat_b = self._left.ref_palm_quat_b.copy()
+            new_ref_pos = left_palm_pos_b[0].detach().cpu().numpy().astype(np.float32)
+            new_ref_quat = left_palm_quat_b[0].detach().cpu().numpy().astype(np.float32)
+            self._left.ref_palm_pos_b = new_ref_pos
+            self._left.ref_palm_quat_b = new_ref_quat
+            _setup_recenter(self._left, new_ref_pos, new_ref_quat)
 
     def step(self) -> dict:
         """Poll Quest, emit per-env (pose, grip, root_vel) command tensors.
@@ -473,6 +523,25 @@ class QuestController:
 
         cur_pos, cur_quat = _quest_pose_to_pos_quat(quest_pose)
 
+        # ---- Stale-data watchdog ----
+        # If the raw Quest position hasn't moved in ~4 s, oculus_reader
+        # is probably stuck (companion APK crashed or ADB stalled). Print
+        # a one-shot warning so the operator notices the disconnect.
+        # Suppressed in stub mode (where constant pose is expected).
+        if side.last_raw_quest_pos is not None and not self.cfg.stub:
+            if float(np.linalg.norm(cur_pos - side.last_raw_quest_pos)) < 1e-3:
+                side.stale_counter += 1
+                if side.stale_counter == self.cfg.stale_warn_steps:
+                    print("[QuestController] WARNING: right Quest controller "
+                          "position has been frozen for "
+                          f"{self.cfg.stale_warn_steps * 0.02:.1f}s. "
+                          "oculus_reader / companion APK likely stalled. "
+                          "Restart the APK on the headset, or relaunch "
+                          "deploy_sim.py.", flush=True)
+            else:
+                side.stale_counter = 0
+        side.last_raw_quest_pos = cur_pos.copy()
+
         # ---- Quat sign canonicalization (raw Quest readings) ----
         # Quaternions q and -q represent the same physical rotation, but
         # delta = q_now * conj(q_ref) gives different results depending
@@ -483,6 +552,28 @@ class QuestController:
             if float(np.dot(cur_quat, side.last_raw_quest_quat)) < 0.0:
                 cur_quat = -cur_quat
         side.last_raw_quest_quat = cur_quat.copy()
+
+        # ---- Recenter ramp (active for cfg.recenter_steps after calibrate()) ----
+        # Time-controlled lerp from where the target was when calibrate()
+        # was called toward the new ref_palm. Quest motion is ignored
+        # during the ramp so the operator can't accidentally tug the
+        # recenter mid-flight.
+        if side.recenter_steps_remaining > 0:
+            total = max(1, self.cfg.recenter_steps)
+            alpha = 1.0 - (side.recenter_steps_remaining / total)
+            alpha = float(np.clip(alpha, 0.0, 1.0))
+            target_pos_b = (
+                (1.0 - alpha) * side.recenter_start_pos_b
+                + alpha * side.ref_palm_pos_b
+            )
+            target_quat_b = _slerp(
+                side.recenter_start_quat_b, side.ref_palm_quat_b, alpha
+            )
+            side.recenter_steps_remaining -= 1
+            side.last_target_pos_b = target_pos_b.astype(np.float32)
+            side.last_target_quat_b = target_quat_b.astype(np.float32)
+            side.last_grip = grip
+            return side.last_target_pos_b, side.last_target_quat_b, grip
 
         # ---- Compute target ----
         delta_pos_quest = (cur_pos - side.ref_quest_pos) * self.cfg.position_scale
