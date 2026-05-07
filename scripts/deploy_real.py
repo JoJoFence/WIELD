@@ -62,7 +62,10 @@ def parse_args():
                    help="Use stubbed Quest. Combined with the real robot, this means the robot "
                         "just holds its calibration pose — useful as the very first integration test.")
     p.add_argument("--quest_ip", type=str, default=None)
-    p.add_argument("--position_scale", type=float, default=1.0)
+    p.add_argument("--position_scale", type=float, default=0.5,
+                   help="Hand motion → robot palm motion scale.")
+    p.add_argument("--headset_orientation", type=str, default="facing_operator",
+                   choices=["on_head", "facing_operator"])
     # Safety
     p.add_argument("--max_delta_per_step", type=float, default=0.10,
                    help="More conservative than sim's 0.15 — real motors hit stops harder.")
@@ -186,6 +189,7 @@ def main():
         use_right=True,
         use_left=False,
         deadman_threshold=deadman_threshold,
+        headset_orientation=args.headset_orientation,
     )
     ctrl = QuestController(quest_cfg, num_envs=1, device="cpu")
 
@@ -297,7 +301,12 @@ def main():
                     right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
                     right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
                 )
-                print("[deploy_real] recalibrated.", flush=True)
+                if ctrl._right.is_calibrated():
+                    print(f"[deploy_real] recalibrated. ref palm = {rp_pos.round(3)}",
+                          flush=True)
+                else:
+                    print("[deploy_real] WARNING: recalibrate ignored — Quest right "
+                          "controller wasn't tracked.", flush=True)
 
             right_target = np.concatenate([
                 cmd["right_target_pos_b"][0].numpy(),

@@ -45,17 +45,39 @@ from .oculus_interface import OculusFrame, OculusInterface
 
 
 # Rotation from Quest world frame to robot pelvis frame.
-# Derived from axis mapping:
-#   Quest +x → robot -y;  Quest +y → robot +z;  Quest -z → robot +x.
-# As a 3x3 matrix R such that v_robot = R @ v_quest.
-_R_QUEST_TO_ROBOT = np.array([
+# TWO valid configurations depending on where the operator's headset is:
+#
+#   "on_head" (or: headset facing the same direction as the operator):
+#       Quest +x → robot -y;  Quest +y → robot +z;  Quest -z → robot +x.
+#       This is the standard XR convention — operator wears the headset
+#       (or sets it on a desk pointing AWAY from themselves).
+#
+#   "facing_operator" (headset on a desk pointing AT the operator —
+#       e.g., the proximity-sensor-taped setup so they can see their
+#       monitor while still having controller tracking):
+#       The Quest's frame is rotated 180° about the up axis relative to
+#       on_head. So Quest +x flips and Quest -z flips:
+#       Quest +x → robot +y;  Quest +y → robot +z;  Quest +z → robot +x.
+#
+# Picking the wrong one causes hand motion to translate to robot motion
+# in mirror-image directions — symptoms include: arm flung into bad
+# poses, "elbow touching waist", target far outside trained workspace.
+_R_QUEST_TO_ROBOT_ON_HEAD = np.array([
     [0.0, 0.0, -1.0],
     [-1.0, 0.0, 0.0],
     [0.0, 1.0, 0.0],
 ], dtype=np.float32)
-# Same rotation as a unit quaternion (w, x, y, z). Used to rotate quat
-# deltas via similarity transform: q_robot_delta = q_R * q_quest_delta * q_R^-1.
-_Q_QUEST_TO_ROBOT = np.array([0.5, 0.5, -0.5, -0.5], dtype=np.float32)
+# 180° about y (up) applied to the on_head matrix.
+_R_QUEST_TO_ROBOT_FACING_OPERATOR = np.array([
+    [0.0, 0.0, 1.0],
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+], dtype=np.float32)
+
+# Quaternion equivalents for transforming orientation deltas via similarity.
+_Q_QUEST_TO_ROBOT_ON_HEAD = np.array([0.5, 0.5, -0.5, -0.5], dtype=np.float32)
+# 180° about y composed: q_y180 * q_on_head
+_Q_QUEST_TO_ROBOT_FACING_OPERATOR = np.array([0.5, -0.5, -0.5, 0.5], dtype=np.float32)
 
 
 @dataclass
@@ -85,6 +107,23 @@ class QuestControllerCfg:
     """Which Quest analog signal becomes the grip command — 'trigger'
     (preferred for finray pinch) or 'grip' (the side button)."""
 
+    headset_orientation: str = "on_head"
+    """One of: 'on_head' or 'facing_operator'.
+
+    'on_head':         operator wears the headset, OR the headset is on
+                       a desk pointing in the same direction the operator
+                       faces. Use the standard XR axis mapping.
+    'facing_operator': headset is on a desk pointing AT the operator (the
+                       proximity-sensor-taped setup so they can watch a
+                       monitor with their own eyes). Axes flip 180° about
+                       up to match the operator's body frame.
+
+    Picking the wrong one mirrors hand→robot motion and causes wild
+    arm flailing. Tell the difference by holding the right controller
+    forward (away from your body): the robot's right palm should also
+    move forward (in body +x). If it moves backward instead, switch
+    this setting."""
+
     deadman_threshold: float = 0.5
     """Right-grip side-button must exceed this to engage teleop. When the
     operator releases the side-button (e.g., setting the controller down),
@@ -95,6 +134,14 @@ class QuestControllerCfg:
     Set to 0.0 to disable the deadman (always engaged) — only do this if
     you're aware that releasing the controller will cause the robot to
     track the controller's resting pose."""
+
+    workspace_pos_min: tuple[float, float, float] = (-0.10, -0.40, -0.30)
+    workspace_pos_max: tuple[float, float, float] = (0.55, 0.40, 0.55)
+    """Per-axis (xyz, pelvis frame) clamp on the right palm target before
+    it's emitted. Prevents Quest motion from commanding the policy to
+    targets outside its trained workspace, which is what causes the wild
+    arm motions when you reach far away from your body. Tune these
+    inward if you're seeing wild motion at the edges."""
 
 
 # ---------- Quaternion helpers (numpy, all wxyz) ----------
@@ -198,6 +245,22 @@ class QuestController:
         self.device = device
 
         self._oculus = OculusInterface(ip_address=cfg.ip_address, stub=cfg.stub)
+
+        # Pick the Quest→robot rotation based on headset orientation.
+        if cfg.headset_orientation == "facing_operator":
+            self._R = _R_QUEST_TO_ROBOT_FACING_OPERATOR
+            self._q_R = _Q_QUEST_TO_ROBOT_FACING_OPERATOR
+        elif cfg.headset_orientation == "on_head":
+            self._R = _R_QUEST_TO_ROBOT_ON_HEAD
+            self._q_R = _Q_QUEST_TO_ROBOT_ON_HEAD
+        else:
+            raise ValueError(
+                f"headset_orientation must be 'on_head' or 'facing_operator', "
+                f"got {cfg.headset_orientation!r}"
+            )
+
+        self._workspace_min = np.asarray(cfg.workspace_pos_min, dtype=np.float32)
+        self._workspace_max = np.asarray(cfg.workspace_pos_max, dtype=np.float32)
 
         self._left = _SideState(enabled=cfg.use_left)
         self._right = _SideState(enabled=cfg.use_right)
@@ -368,13 +431,19 @@ class QuestController:
         # into robot pelvis frame, add to reference robot palm pose.
         cur_pos, cur_quat = _quest_pose_to_pos_quat(quest_pose)
         delta_pos_quest = (cur_pos - side.ref_quest_pos) * self.cfg.position_scale
-        delta_pos_robot = _R_QUEST_TO_ROBOT @ delta_pos_quest
+        delta_pos_robot = self._R @ delta_pos_quest
         target_pos_b = side.ref_palm_pos_b + delta_pos_robot
+
+        # Clamp the commanded palm target into the configured workspace
+        # box. Without this, large Quest motions can drive the policy to
+        # targets outside its trained workspace, where it produces wild
+        # arm extensions.
+        target_pos_b = np.clip(target_pos_b, self._workspace_min, self._workspace_max)
 
         # Quat delta = current * conj(reference) — relative rotation in Quest frame
         delta_q_quest = _quat_mul(cur_quat, _quat_conj(side.ref_quest_quat))
         # Conjugate to robot frame: q_R * delta * q_R^-1
-        delta_q_robot = _quat_mul(_Q_QUEST_TO_ROBOT, _quat_mul(delta_q_quest, _quat_conj(_Q_QUEST_TO_ROBOT)))
+        delta_q_robot = _quat_mul(self._q_R, _quat_mul(delta_q_quest, _quat_conj(self._q_R)))
         target_quat_b = _quat_mul(delta_q_robot, side.ref_palm_quat_b)
         target_quat_b = target_quat_b / max(np.linalg.norm(target_quat_b), 1e-9)
 

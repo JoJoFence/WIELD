@@ -52,7 +52,15 @@ def parse_args():
     p.add_argument("--stub", action="store_true",
                    help="Use stubbed Quest (no device).")
     p.add_argument("--quest_ip", type=str, default=None)
-    p.add_argument("--position_scale", type=float, default=1.0)
+    p.add_argument("--position_scale", type=float, default=0.5,
+                   help="Hand motion → robot palm motion scale. <1 means the operator "
+                        "moves more than the robot for finer control. Default 0.5.")
+    p.add_argument("--headset_orientation", type=str, default="facing_operator",
+                   choices=["on_head", "facing_operator"],
+                   help="'on_head' = wearing headset OR headset on desk pointing same "
+                        "direction as you. 'facing_operator' = headset on desk pointing "
+                        "AT you (proximity-sensor-taped setup). Picking the wrong one "
+                        "mirror-flips x and z axes and causes wild arm motion.")
     p.add_argument("--episode_length_s", type=float, default=10.0,
                    help="Auto-end episode after this many seconds.")
     p.add_argument("--max_episodes", type=int, default=0,
@@ -198,6 +206,7 @@ def main():
         use_right=True,
         use_left=False,
         deadman_threshold=deadman_threshold,
+        headset_orientation=args.headset_orientation,
     )
     ctrl = QuestController(quest_cfg, num_envs=1, device="cpu")
     if args.stub:
@@ -304,7 +313,15 @@ def main():
                     right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
                     right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
                 )
-                print("[deploy_sim] recalibrated.", flush=True)
+                # Verify it took — if Quest tracking was lost at the
+                # moment of calibrate(), it would silently no-op.
+                if ctrl._right.is_calibrated():
+                    print(f"[deploy_sim] recalibrated. ref palm = {rp_pos.round(3)}",
+                          flush=True)
+                else:
+                    print("[deploy_sim] WARNING: recalibrate ignored — Quest right "
+                          "controller wasn't tracked. Wave it to wake up the trackers "
+                          "and try again.", flush=True)
 
             right_target = np.concatenate([
                 cmd["right_target_pos_b"][0].numpy(),
