@@ -144,6 +144,22 @@ class QuestControllerCfg:
     arm motions when you reach far away from your body. Tune these
     inward if you're seeing wild motion at the edges."""
 
+    max_target_pos_delta_per_step: float = 0.03
+    """Max per-step (20 ms) palm position delta in meters. 0.03 m/step =
+    1.5 m/s peak palm speed — fast enough for natural hand motion,
+    aggressive enough to absorb most Quest tracking glitches into a
+    couple of clamped frames instead of a single big jump that the policy
+    has to react to.
+
+    The downstream joint rate limiter still runs after this, so this is
+    the *first* line of defense against bad Quest data."""
+
+    max_target_quat_angle_per_step: float = 0.05
+    """Max per-step palm orientation delta in radians (~2.9°/step =
+    143°/s). Slerp-clamps the target orientation toward the new value
+    each step. Catches Quest quat-sign flips that survive the upstream
+    sign-canonicalization."""
+
 
 # ---------- Quaternion helpers (numpy, all wxyz) ----------
 
@@ -217,9 +233,36 @@ class _SideState:
     last_target_pos_b: Optional[np.ndarray] = None
     last_target_quat_b: Optional[np.ndarray] = None
     last_grip: float = 0.0
+    # Last raw Quest quat we saw on this side. Used to canonicalize the
+    # sign of consecutive readings — the Quest occasionally reports the
+    # same physical orientation as q vs. -q, which produces a wildly
+    # different numerical delta if not handled.
+    last_raw_quest_quat: Optional[np.ndarray] = None
 
     def is_calibrated(self) -> bool:
         return self.ref_quest_pos is not None and self.ref_palm_pos_b is not None
+
+
+def _slerp(q1: np.ndarray, q2: np.ndarray, t: float) -> np.ndarray:
+    """Spherical linear interpolation between two unit quaternions.
+
+    Picks the shortest rotation arc (negates q2 if dot < 0). Falls back
+    to lerp+normalize when the rotations are very close to avoid
+    degenerate sin(angle) = 0.
+    """
+    dot = float(np.dot(q1, q2))
+    if dot < 0.0:
+        q2 = -q2
+        dot = -dot
+    if dot > 0.9995:
+        out = q1 + t * (q2 - q1)
+        return out / max(np.linalg.norm(out), 1e-9)
+    theta_0 = np.arccos(min(1.0, dot))
+    sin_theta_0 = np.sin(theta_0)
+    s1 = np.sin((1.0 - t) * theta_0) / sin_theta_0
+    s2 = np.sin(t * theta_0) / sin_theta_0
+    out = s1 * q1 + s2 * q2
+    return out.astype(q1.dtype)
 
 
 class QuestController:
@@ -428,25 +471,59 @@ class QuestController:
         if quest_pose is None or freeze:
             return side.last_target_pos_b.copy(), side.last_target_quat_b.copy(), side.last_grip
 
-        # Decompose current pose, compute deltas in Quest frame, transform
-        # into robot pelvis frame, add to reference robot palm pose.
         cur_pos, cur_quat = _quest_pose_to_pos_quat(quest_pose)
+
+        # ---- Quat sign canonicalization (raw Quest readings) ----
+        # Quaternions q and -q represent the same physical rotation, but
+        # delta = q_now * conj(q_ref) gives different results depending
+        # on the sign convention the reader emits each frame. Force every
+        # reading to have positive dot with the previous one so the
+        # numerical deltas stay continuous.
+        if side.last_raw_quest_quat is not None:
+            if float(np.dot(cur_quat, side.last_raw_quest_quat)) < 0.0:
+                cur_quat = -cur_quat
+        side.last_raw_quest_quat = cur_quat.copy()
+
+        # ---- Compute target ----
         delta_pos_quest = (cur_pos - side.ref_quest_pos) * self.cfg.position_scale
         delta_pos_robot = self._R @ delta_pos_quest
         target_pos_b = side.ref_palm_pos_b + delta_pos_robot
 
-        # Clamp the commanded palm target into the configured workspace
-        # box. Without this, large Quest motions can drive the policy to
-        # targets outside its trained workspace, where it produces wild
-        # arm extensions.
+        # Clamp into the configured workspace box (prevents Quest motion
+        # from commanding past the policy's trained reach envelope).
         target_pos_b = np.clip(target_pos_b, self._workspace_min, self._workspace_max)
 
-        # Quat delta = current * conj(reference) — relative rotation in Quest frame
+        # Quat delta = current * conj(reference). Force shortest path.
         delta_q_quest = _quat_mul(cur_quat, _quat_conj(side.ref_quest_quat))
-        # Conjugate to robot frame: q_R * delta * q_R^-1
+        if delta_q_quest[0] < 0.0:
+            delta_q_quest = -delta_q_quest
         delta_q_robot = _quat_mul(self._q_R, _quat_mul(delta_q_quest, _quat_conj(self._q_R)))
         target_quat_b = _quat_mul(delta_q_robot, side.ref_palm_quat_b)
         target_quat_b = target_quat_b / max(np.linalg.norm(target_quat_b), 1e-9)
+
+        # ---- Target rate limit (the main robustness layer) ----
+        # Per-step caps on how much the commanded target can change. A
+        # bad Quest frame can only nudge the target by at most
+        # max_target_pos_delta_per_step / quat_angle_per_step before the
+        # next frame either confirms it (and we slowly converge) or
+        # refutes it (and the bad frame's effect is bounded to one step).
+        if side.last_target_pos_b is not None:
+            d = target_pos_b - side.last_target_pos_b
+            d_norm = float(np.linalg.norm(d))
+            max_d = self.cfg.max_target_pos_delta_per_step
+            if d_norm > max_d:
+                target_pos_b = side.last_target_pos_b + d * (max_d / d_norm)
+
+        if side.last_target_quat_b is not None:
+            dot = float(np.dot(side.last_target_quat_b, target_quat_b))
+            if dot < 0.0:
+                target_quat_b = -target_quat_b
+                dot = -dot
+            angle = 2.0 * np.arccos(min(1.0, dot))
+            max_angle = self.cfg.max_target_quat_angle_per_step
+            if angle > max_angle:
+                t = max_angle / angle
+                target_quat_b = _slerp(side.last_target_quat_b, target_quat_b, t)
 
         side.last_target_pos_b = target_pos_b
         side.last_target_quat_b = target_quat_b
