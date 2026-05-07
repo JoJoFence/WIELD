@@ -515,50 +515,48 @@ class QuestController:
                 0.0,
             )
 
-        # Frozen (deadman released / paused) or tracking lost: hold last
-        # target. Grip ALSO holds at last value — releasing the deadman
-        # shouldn't suddenly drop a held object.
-        if quest_pose is None or freeze:
-            return side.last_target_pos_b.copy(), side.last_target_quat_b.copy(), side.last_grip
+        # ---- Pre-process raw Quest data (always, when pose is valid) ----
+        # Sign-canonicalize, run stale watchdog. Done BEFORE state
+        # branching because it affects the raw last-quest tracking that
+        # subsequent code reads.
+        cur_pos = None
+        cur_quat = None
+        if quest_pose is not None:
+            cur_pos, cur_quat = _quest_pose_to_pos_quat(quest_pose)
 
-        cur_pos, cur_quat = _quest_pose_to_pos_quat(quest_pose)
+            # Stale-data watchdog (skip in stub).
+            if side.last_raw_quest_pos is not None and not self.cfg.stub:
+                if float(np.linalg.norm(cur_pos - side.last_raw_quest_pos)) < 1e-3:
+                    side.stale_counter += 1
+                    if side.stale_counter == self.cfg.stale_warn_steps:
+                        print("[QuestController] WARNING: right Quest controller "
+                              "position has been frozen for "
+                              f"{self.cfg.stale_warn_steps * 0.02:.1f}s. "
+                              "oculus_reader / companion APK likely stalled. "
+                              "Restart the APK on the headset, or relaunch "
+                              "deploy_sim.py.", flush=True)
+                else:
+                    side.stale_counter = 0
+            side.last_raw_quest_pos = cur_pos.copy()
 
-        # ---- Stale-data watchdog ----
-        # If the raw Quest position hasn't moved in ~4 s, oculus_reader
-        # is probably stuck (companion APK crashed or ADB stalled). Print
-        # a one-shot warning so the operator notices the disconnect.
-        # Suppressed in stub mode (where constant pose is expected).
-        if side.last_raw_quest_pos is not None and not self.cfg.stub:
-            if float(np.linalg.norm(cur_pos - side.last_raw_quest_pos)) < 1e-3:
-                side.stale_counter += 1
-                if side.stale_counter == self.cfg.stale_warn_steps:
-                    print("[QuestController] WARNING: right Quest controller "
-                          "position has been frozen for "
-                          f"{self.cfg.stale_warn_steps * 0.02:.1f}s. "
-                          "oculus_reader / companion APK likely stalled. "
-                          "Restart the APK on the headset, or relaunch "
-                          "deploy_sim.py.", flush=True)
-            else:
-                side.stale_counter = 0
-        side.last_raw_quest_pos = cur_pos.copy()
+            # Sign canonicalization on consecutive raw quats.
+            if side.last_raw_quest_quat is not None:
+                if float(np.dot(cur_quat, side.last_raw_quest_quat)) < 0.0:
+                    cur_quat = -cur_quat
+            side.last_raw_quest_quat = cur_quat.copy()
 
-        # ---- Quat sign canonicalization (raw Quest readings) ----
-        # Quaternions q and -q represent the same physical rotation, but
-        # delta = q_now * conj(q_ref) gives different results depending
-        # on the sign convention the reader emits each frame. Force every
-        # reading to have positive dot with the previous one so the
-        # numerical deltas stay continuous.
-        if side.last_raw_quest_quat is not None:
-            if float(np.dot(cur_quat, side.last_raw_quest_quat)) < 0.0:
-                cur_quat = -cur_quat
-        side.last_raw_quest_quat = cur_quat.copy()
-
-        # ---- Recenter ramp (active for cfg.recenter_steps after calibrate()) ----
-        # Time-controlled lerp from where the target was when calibrate()
-        # was called toward the new ref_palm. Quest motion is ignored
-        # during the ramp so the operator can't accidentally tug the
-        # recenter mid-flight.
+        # ---- Recenter ramp (runs REGARDLESS of freeze state) ----
+        # Pressing A while the deadman is released should still snap the
+        # robot back to safe-neutral — we don't gate the ramp on engaged
+        # state. Quest motion is ignored during the ramp by design (the
+        # ramp is purely time-controlled).
+        # We DO update ref_quest each frame during the ramp so that when
+        # active teleop resumes after the ramp, delta from ref starts at
+        # zero (the operator's hand is wherever it is now).
         if side.recenter_steps_remaining > 0:
+            if cur_pos is not None and cur_quat is not None:
+                side.ref_quest_pos = cur_pos.copy()
+                side.ref_quest_quat = cur_quat.copy()
             total = max(1, self.cfg.recenter_steps)
             alpha = 1.0 - (side.recenter_steps_remaining / total)
             alpha = float(np.clip(alpha, 0.0, 1.0))
@@ -574,6 +572,18 @@ class QuestController:
             side.last_target_quat_b = target_quat_b.astype(np.float32)
             side.last_grip = grip
             return side.last_target_pos_b, side.last_target_quat_b, grip
+
+        # ---- Frozen (deadman released / paused / tracking lost) ----
+        # Hold last target. CRITICAL: also keep ref_quest tracking the
+        # current Quest pose so that when active teleop resumes (re-engage),
+        # delta = quest_now - ref_quest = zero. Without this, every
+        # disengage/re-engage cycle injects a "snap" because the operator's
+        # hand has wandered while disengaged.
+        if quest_pose is None or freeze:
+            if cur_pos is not None and cur_quat is not None:
+                side.ref_quest_pos = cur_pos.copy()
+                side.ref_quest_quat = cur_quat.copy()
+            return side.last_target_pos_b.copy(), side.last_target_quat_b.copy(), side.last_grip
 
         # ---- Compute target ----
         delta_pos_quest = (cur_pos - side.ref_quest_pos) * self.cfg.position_scale
