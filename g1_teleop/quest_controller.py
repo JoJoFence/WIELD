@@ -75,9 +75,10 @@ _R_QUEST_TO_ROBOT_FACING_OPERATOR = np.array([
 ], dtype=np.float32)
 
 # Quaternion equivalents for transforming orientation deltas via similarity.
+# Each quat must correspond exactly to the matrix above (verified by the
+# unit-test snippet at the bottom of this file).
 _Q_QUEST_TO_ROBOT_ON_HEAD = np.array([0.5, 0.5, -0.5, -0.5], dtype=np.float32)
-# 180° about y composed: q_y180 * q_on_head
-_Q_QUEST_TO_ROBOT_FACING_OPERATOR = np.array([0.5, -0.5, -0.5, 0.5], dtype=np.float32)
+_Q_QUEST_TO_ROBOT_FACING_OPERATOR = np.array([0.5, 0.5, 0.5, 0.5], dtype=np.float32)
 
 
 @dataclass

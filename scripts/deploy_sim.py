@@ -52,9 +52,11 @@ def parse_args():
     p.add_argument("--stub", action="store_true",
                    help="Use stubbed Quest (no device).")
     p.add_argument("--quest_ip", type=str, default=None)
-    p.add_argument("--position_scale", type=float, default=0.5,
-                   help="Hand motion → robot palm motion scale. <1 means the operator "
-                        "moves more than the robot for finer control. Default 0.5.")
+    p.add_argument("--position_scale", type=float, default=1.0,
+                   help="Hand motion → robot palm motion scale. 1.0 = 1 m hand → 1 m "
+                        "robot palm. Lower for finer control, higher for coarser. The "
+                        "workspace clamp inside QuestController prevents large motions "
+                        "from overshooting the trained reach envelope, so 1.0 is safe.")
     p.add_argument("--headset_orientation", type=str, default="facing_operator",
                    choices=["on_head", "facing_operator"],
                    help="'on_head' = wearing headset OR headset on desk pointing same "
@@ -244,40 +246,37 @@ def main():
         viewer = mujoco.viewer.launch_passive(sim.model, sim.data)
         print("[deploy_sim] viewer launched.", flush=True)
 
-    # ---- Reset + initial calibration ----
-    sim.reset()
-    state = sim.get_state()
-    safety.seed(state.joint_pos_bfs)
-    # Use FK to get current palm poses for calibration (in pelvis frame).
-    kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
-    rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
-    lp_pos, lp_quat, _ = kin.body_pose_b("left_gripper_mount")
-    import torch
-    ctrl.calibrate(
-        right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
-        right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
-    )
-    # Sanity: did calibration actually take? (Will be False if Quest tracking
-    # was lost at the moment of calibrate() — silent failure mode.)
-    if not args.stub and not ctrl._right.is_calibrated():
-        print("[deploy_sim] WARNING: right Quest controller was NOT tracked "
-              "at calibration time. Right hand will hold sentinel zero pose. "
-              "Re-launch with the controller awake + visible to the headset, "
-              "or press Right A to recalibrate once tracking is back.",
-              flush=True)
-    # Hold left palm at its reset pose (pelvis frame, 7-D).
-    left_target_pose_held = np.concatenate([lp_pos, lp_quat])
-
-    # Compute "safe neutral" palm poses — what the palms naturally rest at
-    # when the policy holds the default joint pose. These are what we lerp
-    # the right target toward during ESTOP, so the policy actively returns
-    # the robot to a stable arms-at-sides stance.
+    # Compute "safe neutral" palm poses FIRST — what the palms naturally
+    # rest at when the policy holds the default joint pose. These are
+    # used as the calibration anchor (so each recalibrate snaps the robot
+    # back to home pose) AND as the ESTOP ramp target.
     kin.set_joints(runner.default_joint_pos, np.zeros(runner.action_dim, dtype=np.float32))
     sn_lp_pos, sn_lp_quat, _ = kin.body_pose_b("left_gripper_mount")
     sn_rp_pos, sn_rp_quat, _ = kin.body_pose_b("right_gripper_mount")
     safe_left_pose = np.concatenate([sn_lp_pos, sn_lp_quat]).astype(np.float32)
     safe_right_pose = np.concatenate([sn_rp_pos, sn_rp_quat]).astype(np.float32)
-    print(f"[deploy_sim] calibrated. safe-neutral right palm = {sn_rp_pos.round(3)}", flush=True)
+    # Left palm is also held at safe-neutral (no separate left teleop yet).
+    left_target_pose_held = safe_left_pose.copy()
+
+    # ---- Reset + initial calibration ----
+    sim.reset()
+    state = sim.get_state()
+    safety.seed(state.joint_pos_bfs)
+    import torch
+    # Initial calibration uses safe-neutral as the palm reference, same as
+    # any subsequent recalibrate (right A). This means the robot's first
+    # commanded target IS safe-neutral, identical to its FK-of-default
+    # pose — no startup transient.
+    ctrl.calibrate(
+        right_palm_pos_b=torch.from_numpy(safe_right_pose[:3]).unsqueeze(0),
+        right_palm_quat_b=torch.from_numpy(safe_right_pose[3:]).unsqueeze(0),
+    )
+    if not args.stub and not ctrl._right.is_calibrated():
+        print("[deploy_sim] WARNING: right Quest controller was NOT tracked "
+              "at calibration time. Wave the controller and press right A.",
+              flush=True)
+    print(f"[deploy_sim] calibrated. safe-neutral right palm = {sn_rp_pos.round(3)}",
+          flush=True)
 
     rec.start()
     print("[deploy_sim] running. R-A=recalibrate, R-B=hold, L-Y=ESTOP, R-stick=resume.",
@@ -306,22 +305,23 @@ def main():
             # 2. Quest -> command
             cmd = ctrl.step()
             if cmd["recalibrate_requested"]:
-                # Re-anchor at current palm pose
-                kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
-                rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+                # Recalibrate = recenter to safe-neutral pose. Anchor the
+                # *robot palm reference* to safe-neutral (NOT to the
+                # current robot palm), so the next step the policy is
+                # commanded back to the arms-at-sides home pose. The
+                # *Quest reference* is captured at the operator's current
+                # hand pose, so future deltas start from zero.
                 ctrl.calibrate(
-                    right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
-                    right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
+                    right_palm_pos_b=torch.from_numpy(safe_right_pose[:3]).unsqueeze(0),
+                    right_palm_quat_b=torch.from_numpy(safe_right_pose[3:]).unsqueeze(0),
                 )
-                # Verify it took — if Quest tracking was lost at the
-                # moment of calibrate(), it would silently no-op.
                 if ctrl._right.is_calibrated():
-                    print(f"[deploy_sim] recalibrated. ref palm = {rp_pos.round(3)}",
+                    print("[deploy_sim] recalibrated. robot snapping to safe-neutral.",
                           flush=True)
                 else:
                     print("[deploy_sim] WARNING: recalibrate ignored — Quest right "
-                          "controller wasn't tracked. Wave it to wake up the trackers "
-                          "and try again.", flush=True)
+                          "controller wasn't tracked. Wave it to wake the trackers, "
+                          "then press A again.", flush=True)
 
             right_target = np.concatenate([
                 cmd["right_target_pos_b"][0].numpy(),

@@ -62,8 +62,8 @@ def parse_args():
                    help="Use stubbed Quest. Combined with the real robot, this means the robot "
                         "just holds its calibration pose — useful as the very first integration test.")
     p.add_argument("--quest_ip", type=str, default=None)
-    p.add_argument("--position_scale", type=float, default=0.5,
-                   help="Hand motion → robot palm motion scale.")
+    p.add_argument("--position_scale", type=float, default=1.0,
+                   help="Hand motion → robot palm motion scale (default 1:1).")
     p.add_argument("--headset_orientation", type=str, default="facing_operator",
                    choices=["on_head", "facing_operator"])
     # Safety
@@ -239,27 +239,22 @@ def main():
         mirror_data = kin.data
         print("[deploy_real] mirror viewer launched.", flush=True)
 
-    # ---- Calibration: use FK on robot's current pose ----
-    kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
-    rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
-    lp_pos, lp_quat, _ = kin.body_pose_b("left_gripper_mount")
-    import torch
-    ctrl.calibrate(
-        right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
-        right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
-    )
-    left_target_pose_held = np.concatenate([lp_pos, lp_quat])
-
-    # Safe-neutral palm poses (palms at default arm pose). Used as the
-    # ESTOP target so the policy actively returns the robot to a stable
-    # arms-at-sides stance, instead of trying to hold default joint pose
-    # statically (which the soft BeyondMimic gains can't do without active
-    # policy compensation — the robot would just collapse).
+    # ---- Safe-neutral palm poses (palms at default arm pose) ----
+    # These anchor BOTH the Quest reference (so each recalibrate snaps the
+    # robot to home) and the ESTOP ramp target. Without this anchoring,
+    # orientation drift accumulates across recalibrates.
     kin.set_joints(runner.default_joint_pos, np.zeros(runner.action_dim, dtype=np.float32))
     sn_lp_pos, sn_lp_quat, _ = kin.body_pose_b("left_gripper_mount")
     sn_rp_pos, sn_rp_quat, _ = kin.body_pose_b("right_gripper_mount")
     safe_left_pose = np.concatenate([sn_lp_pos, sn_lp_quat]).astype(np.float32)
     safe_right_pose = np.concatenate([sn_rp_pos, sn_rp_quat]).astype(np.float32)
+    left_target_pose_held = safe_left_pose.copy()
+
+    import torch
+    ctrl.calibrate(
+        right_palm_pos_b=torch.from_numpy(safe_right_pose[:3]).unsqueeze(0),
+        right_palm_quat_b=torch.from_numpy(safe_right_pose[3:]).unsqueeze(0),
+    )
     print(f"[deploy_real] calibrated. safe-neutral right palm = {sn_rp_pos.round(3)}",
           flush=True)
 
@@ -295,14 +290,13 @@ def main():
             # 3. Quest
             cmd = ctrl.step()
             if cmd["recalibrate_requested"]:
-                kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
-                rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+                # Recenter to safe-neutral; see deploy_sim for the rationale.
                 ctrl.calibrate(
-                    right_palm_pos_b=torch.from_numpy(rp_pos).unsqueeze(0),
-                    right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
+                    right_palm_pos_b=torch.from_numpy(safe_right_pose[:3]).unsqueeze(0),
+                    right_palm_quat_b=torch.from_numpy(safe_right_pose[3:]).unsqueeze(0),
                 )
                 if ctrl._right.is_calibrated():
-                    print(f"[deploy_real] recalibrated. ref palm = {rp_pos.round(3)}",
+                    print("[deploy_real] recalibrated. robot snapping to safe-neutral.",
                           flush=True)
                 else:
                     print("[deploy_real] WARNING: recalibrate ignored — Quest right "
