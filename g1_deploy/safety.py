@@ -172,28 +172,23 @@ class SafetyController:
                 # see a phantom rate-limit jump on resume.
                 self.seed(cur)
 
-        # ---- Pre-clip target by mode ----
-        if self._mode == SafetyMode.NORMAL:
-            target = policy
-        elif self._mode == SafetyMode.HOLD:
-            target = self._last_safe.copy()
-        elif self._mode == SafetyMode.ESTOP_RAMPING:
-            alpha = min(1.0, self._estop_t / self._estop_ramp_s)
-            assert self._estop_start_pose is not None
-            target = (1.0 - alpha) * self._estop_start_pose + alpha * self._default
-        else:  # ESTOP_HELD
-            target = self._default.copy()
+        # ---- Compute target ----
+        # Critical: in ALL modes we keep the policy in the loop. Soft
+        # BeyondMimic gains can't hold the robot statically — the policy's
+        # active balance is what keeps it upright. So we never override
+        # joint targets with default_joint_pos; instead the deploy loop is
+        # responsible for choosing what target *pose* (palm pose) to feed
+        # the policy in HOLD / ESTOP states. SafetyController only does
+        # rate-limit + clip on the resulting policy output.
+        target = policy
 
         # ---- Per-joint range clip ----
         target = np.clip(target, self._safe_lo, self._safe_hi)
 
-        # ---- Per-step rate limit (skipped during ESTOP ramp; the ramp is
-        # already a smooth interpolation, additional limiting would just slow
-        # the safe return).
-        if self._mode != SafetyMode.ESTOP_RAMPING:
-            delta = target - self._last_safe
-            delta = np.clip(delta, -self._max_delta, self._max_delta)
-            target = self._last_safe + delta
+        # ---- Per-step rate limit ----
+        delta = target - self._last_safe
+        delta = np.clip(delta, -self._max_delta, self._max_delta)
+        target = self._last_safe + delta
 
         self._last_safe = target.copy()
 

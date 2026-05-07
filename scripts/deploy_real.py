@@ -245,7 +245,19 @@ def main():
         right_palm_quat_b=torch.from_numpy(rp_quat).unsqueeze(0),
     )
     left_target_pose_held = np.concatenate([lp_pos, lp_quat])
-    print("[deploy_real] calibrated.", flush=True)
+
+    # Safe-neutral palm poses (palms at default arm pose). Used as the
+    # ESTOP target so the policy actively returns the robot to a stable
+    # arms-at-sides stance, instead of trying to hold default joint pose
+    # statically (which the soft BeyondMimic gains can't do without active
+    # policy compensation — the robot would just collapse).
+    kin.set_joints(runner.default_joint_pos, np.zeros(runner.action_dim, dtype=np.float32))
+    sn_lp_pos, sn_lp_quat, _ = kin.body_pose_b("left_gripper_mount")
+    sn_rp_pos, sn_rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+    safe_left_pose = np.concatenate([sn_lp_pos, sn_lp_quat]).astype(np.float32)
+    safe_right_pose = np.concatenate([sn_rp_pos, sn_rp_quat]).astype(np.float32)
+    print(f"[deploy_real] calibrated. safe-neutral right palm = {sn_rp_pos.round(3)}",
+          flush=True)
 
     rec.start()
     print("[deploy_real] running. R-A=recalibrate, R-B=hold, L-Y=ESTOP, R-stick=resume.",
@@ -255,6 +267,9 @@ def main():
     miss_streak = 0
     last_logged_mode = None
     t_loop_target = bridge.dt_policy
+    estop_active_prev = False
+    estop_t = 0.0
+    estop_start_target_right = None
 
     try:
         while True:
@@ -290,6 +305,31 @@ def main():
             ]).astype(np.float32)
             grip_right = float(cmd["right_grip"][0])
 
+            # ESTOP target-pose override. Same logic as deploy_sim — we keep
+            # the policy in the loop and just steer its target toward the
+            # safe-neutral arms-at-sides pose, so the robot stays upright
+            # instead of collapsing under static default joint targets.
+            estop_active = safety.mode in (SafetyMode.ESTOP_RAMPING, SafetyMode.ESTOP_HELD)
+            if estop_active and not estop_active_prev:
+                estop_start_target_right = right_target.copy()
+                estop_t = 0.0
+            elif estop_active:
+                estop_t += bridge.dt_policy
+
+            if safety.mode == SafetyMode.ESTOP_RAMPING:
+                alpha = min(1.0, estop_t / args.estop_ramp_s)
+                right_target = (1.0 - alpha) * estop_start_target_right + alpha * safe_right_pose
+                grip_right = 0.0
+                left_pose_for_obs = (1.0 - alpha) * left_target_pose_held + alpha * safe_left_pose
+            elif safety.mode == SafetyMode.ESTOP_HELD:
+                right_target = safe_right_pose
+                grip_right = 0.0
+                left_pose_for_obs = safe_left_pose
+            else:
+                left_pose_for_obs = left_target_pose_held
+
+            estop_active_prev = estop_active
+
             # 4. Build obs (pelvis frame). For real robot we have IMU but no
             # world position — base_quat from IMU is enough for the obs we need.
             obs = obs_builder.build(
@@ -297,7 +337,7 @@ def main():
                 joint_vel_bfs=state.joint_vel_bfs,
                 base_quat_w=state.base_quat_w,
                 base_ang_vel_b=state.base_ang_vel_b,
-                left_target_pose_b=left_target_pose_held,
+                left_target_pose_b=left_pose_for_obs,
                 right_target_pose_b=right_target,
             )
 
@@ -324,13 +364,10 @@ def main():
 
             # 7. Send to robot
             bridge.set_body_targets(joint_targets)
-            if res.mode in (SafetyMode.ESTOP_RAMPING, SafetyMode.ESTOP_HELD):
-                bridge.set_gripper_targets(grip_left=0.0, grip_right=0.0)
-            else:
-                bridge.set_gripper_targets(grip_left=0.0, grip_right=grip_right)
+            bridge.set_gripper_targets(grip_left=0.0, grip_right=grip_right)
 
             # 8. Record demo (only NORMAL mode)
-            recordable = (res.mode == SafetyMode.NORMAL) and not cmd["paused"]
+            recordable = (res.mode == SafetyMode.NORMAL) and not cmd["paused"] and cmd["engaged"]
             if not args.no_record and recordable:
                 rec.append(
                     obs=obs,

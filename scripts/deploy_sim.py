@@ -34,7 +34,7 @@ sys.stdout.reconfigure(line_buffering=True)
 
 import mujoco
 
-from g1_deploy import ReachPolicyRunner, SafetyController, joint_limits_from_mjcf
+from g1_deploy import ReachPolicyRunner, SafetyController, SafetyMode, joint_limits_from_mjcf
 from g1_deploy.kinematics import G1Kinematics, find_default_mjcf
 from g1_deploy.mujoco_sim import G1MujocoSim
 from g1_deploy.obs_builder import ReachObsBuilder
@@ -258,7 +258,17 @@ def main():
               flush=True)
     # Hold left palm at its reset pose (pelvis frame, 7-D).
     left_target_pose_held = np.concatenate([lp_pos, lp_quat])
-    print("[deploy_sim] calibrated.", flush=True)
+
+    # Compute "safe neutral" palm poses — what the palms naturally rest at
+    # when the policy holds the default joint pose. These are what we lerp
+    # the right target toward during ESTOP, so the policy actively returns
+    # the robot to a stable arms-at-sides stance.
+    kin.set_joints(runner.default_joint_pos, np.zeros(runner.action_dim, dtype=np.float32))
+    sn_lp_pos, sn_lp_quat, _ = kin.body_pose_b("left_gripper_mount")
+    sn_rp_pos, sn_rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+    safe_left_pose = np.concatenate([sn_lp_pos, sn_lp_quat]).astype(np.float32)
+    safe_right_pose = np.concatenate([sn_rp_pos, sn_rp_quat]).astype(np.float32)
+    print(f"[deploy_sim] calibrated. safe-neutral right palm = {sn_rp_pos.round(3)}", flush=True)
 
     rec.start()
     print("[deploy_sim] running. R-A=recalibrate, R-B=hold, L-Y=ESTOP, R-stick=resume.",
@@ -270,9 +280,11 @@ def main():
     t_loop_target = sim.dt_policy  # 0.02 s
     miss_streak = 0
     last_logged_mode = None
-    # Diagnostic: log right_target every ~1 s so the operator can see whether
-    # Quest motion is reaching the env. If this stays constant while the user
-    # waves the controller around, the upstream issue is in OculusInterface.
+    # ESTOP target-pose ramping (handled at deploy-loop level since the
+    # SafetyController no longer overrides joint targets).
+    estop_active_prev = False
+    estop_t = 0.0
+    estop_start_target_right = None
     DIAG_LOG_EVERY = 50  # 50 steps * 20 ms = 1 s
 
     try:
@@ -300,6 +312,31 @@ def main():
             ]).astype(np.float32)
             grip_right = float(cmd["right_grip"][0])
 
+            # ESTOP target-pose override: when SafetyController is in
+            # ESTOP_RAMPING / HELD, drive right_target toward safe_neutral
+            # so the policy actively stabilizes there. Force gripper open.
+            estop_active = safety.mode in (SafetyMode.ESTOP_RAMPING, SafetyMode.ESTOP_HELD)
+            if estop_active and not estop_active_prev:
+                estop_start_target_right = right_target.copy()
+                estop_t = 0.0
+            elif estop_active:
+                estop_t += sim.dt_policy
+
+            if safety.mode == SafetyMode.ESTOP_RAMPING:
+                alpha = min(1.0, estop_t / args.estop_ramp_s)
+                right_target = (1.0 - alpha) * estop_start_target_right + alpha * safe_right_pose
+                grip_right = 0.0
+                # Also use safe-left during ESTOP (in case left was held off-default).
+                left_pose_for_obs = (1.0 - alpha) * left_target_pose_held + alpha * safe_left_pose
+            elif safety.mode == SafetyMode.ESTOP_HELD:
+                right_target = safe_right_pose
+                grip_right = 0.0
+                left_pose_for_obs = safe_left_pose
+            else:
+                left_pose_for_obs = left_target_pose_held
+
+            estop_active_prev = estop_active
+
             # Diagnostic: shows whether Quest motion is reaching the policy.
             if step_idx % DIAG_LOG_EVERY == 0:
                 cur_palm_pos_b, _, _ = kin.body_pose_b("right_gripper_mount")
@@ -317,7 +354,7 @@ def main():
                 joint_vel_bfs=state.joint_vel_bfs,
                 base_quat_w=state.base_quat_w,
                 base_ang_vel_b=state.base_ang_vel_b,
-                left_target_pose_b=left_target_pose_held,
+                left_target_pose_b=left_pose_for_obs,
                 right_target_pose_b=right_target,
             )
 
@@ -345,17 +382,11 @@ def main():
 
             # 6. Send to sim
             sim.set_body_targets(joint_targets)
-            # Gripper: also force-open during e-stop to release any held object.
-            from g1_deploy import SafetyMode  # local import to avoid top-of-file noise
-            if res.mode in (SafetyMode.ESTOP_RAMPING, SafetyMode.ESTOP_HELD):
-                sim.set_gripper_targets(grip_left=0.0, grip_right=0.0)
-            else:
-                sim.set_gripper_targets(grip_left=0.0, grip_right=grip_right)
+            sim.set_gripper_targets(grip_left=0.0, grip_right=grip_right)
 
             # 7. Record demo step (only when in NORMAL — paused / e-stop
             # frames aren't useful imitation data).
-            from g1_deploy import SafetyMode
-            recordable = (res.mode == SafetyMode.NORMAL) and (not cmd["paused"])
+            recordable = (res.mode == SafetyMode.NORMAL) and (not cmd["paused"]) and cmd["engaged"]
             if not args.no_record and recordable:
                 rec.append(
                     obs=obs,
