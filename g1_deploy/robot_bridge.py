@@ -194,10 +194,11 @@ class G1RobotBridge:
             from unitree_sdk2py.idl.unitree_go.msg.dds_ import (  # type: ignore
                 MotorCmds_ as GoMotorCmds_,
                 MotorStates_ as GoMotorStates_,
+                MotorCmd_ as GoMotorCmd_,
             )
-            from unitree_sdk2py.idl.default import (  # type: ignore
-                unitree_go_msg_dds__MotorCmds_ as GoMotorCmdsDefault,
-            )
+            # from unitree_sdk2py.idl.default import (  # type: ignore
+            #     unitree_go_msg_dds__MotorCmds_ as GoMotorCmdsDefault,
+            # )
         except ImportError as e:
             raise ImportError(
                 "unitree_sdk2py is missing the unitree_go message bindings used "
@@ -206,7 +207,9 @@ class G1RobotBridge:
 
         self._HgLowCmd_ = HgLowCmd_
         self._HgLowCmdDefault = HgLowCmdDefault
-        self._GoMotorCmdsDefault = GoMotorCmdsDefault
+        self._GoMotorCmds_ = GoMotorCmds_
+        self._GoMotorCmd_ = GoMotorCmd_
+        # self._GoMotorCmdsDefault = GoMotorCmdsDefault
         self._CRC = CRC()
 
         # Initialize DDS once globally.
@@ -226,9 +229,14 @@ class G1RobotBridge:
             [SDK_KD_BY_NAME[n] for n in self.joint_order_bfs], dtype=np.float64
         )
 
+        # Body state cache (fed by callback).
+        self._state_lock = threading.Lock()
+        self._latest_lowstate = None  # raw msg, may be None until first arrival
+        self._first_state_t = None
+
         # Body sub/pub.
         self._lowstate_sub = ChannelSubscriber("rt/lowstate", HgLowState_)
-        self._lowstate_sub.Init(self._on_lowstate, 10)
+        self._lowstate_sub.Init(self._on_lowstate, 1)
         self._lowcmd_pub = ChannelPublisher("rt/lowcmd", HgLowCmd_)
         self._lowcmd_pub.Init()
 
@@ -242,11 +250,6 @@ class G1RobotBridge:
             self._lowcmd.motor_cmd[i].kp = SDK_DAMPED_KP  # safe-on-construction
             self._lowcmd.motor_cmd[i].kd = SDK_DAMPED_KD
             self._lowcmd.motor_cmd[i].tau = 0.0
-
-        # Body state cache (fed by callback).
-        self._state_lock = threading.Lock()
-        self._latest_lowstate = None  # raw msg, may be None until first arrival
-        self._first_state_t = None
 
         # Gripper state.
         self._enable_left_grip = enable_left_gripper
@@ -263,10 +266,13 @@ class G1RobotBridge:
             self._left_grip_pub = ChannelPublisher("rt/dex1/left/cmd", GoMotorCmds_)
             self._left_grip_pub.Init()
             self._left_grip_sub = ChannelSubscriber("rt/dex1/left/state", GoMotorStates_)
-            self._left_grip_sub.Init(self._on_left_grip_state, 10)
-            self._left_grip_cmd = self._GoMotorCmdsDefault()
-            # MotorCmds is a sequence — resize to 1 (single motor per gripper).
-            self._left_grip_cmd.cmds.resize(1)  # type: ignore
+            self._left_grip_sub.Init(self._on_left_grip_state, 1)
+            # self._left_grip_cmd = self._GoMotorCmdsDefault()
+            # # MotorCmds is a sequence — resize to 1 (single motor per gripper).
+            # self._left_grip_cmd.cmds.resize(1)  # type: ignore
+            self._left_grip_cmd = self._GoMotorCmds_(
+                [self._GoMotorCmd_(0, 0.0, 0.0, 0.0, 0.0, 0.0, [0, 0, 0])]
+            )
         else:
             self._left_grip_pub = None
             self._left_grip_sub = None
@@ -276,9 +282,12 @@ class G1RobotBridge:
             self._right_grip_pub = ChannelPublisher("rt/dex1/right/cmd", GoMotorCmds_)
             self._right_grip_pub.Init()
             self._right_grip_sub = ChannelSubscriber("rt/dex1/right/state", GoMotorStates_)
-            self._right_grip_sub.Init(self._on_right_grip_state, 10)
-            self._right_grip_cmd = self._GoMotorCmdsDefault()
-            self._right_grip_cmd.cmds.resize(1)  # type: ignore
+            self._right_grip_sub.Init(self._on_right_grip_state, 1)
+            # self._right_grip_cmd = self._GoMotorCmdsDefault()
+            # self._right_grip_cmd.cmds.resize(1)  # type: ignore
+            self._right_grip_cmd = self._GoMotorCmds_(
+                [self._GoMotorCmd_(0, 0.0, 0.0, 0.0, 0.0, 0.0, [0, 0, 0])]
+            )
         else:
             self._right_grip_pub = None
             self._right_grip_sub = None

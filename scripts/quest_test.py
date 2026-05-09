@@ -14,10 +14,14 @@ Usage:
     python scripts/quest_test.py --stub         # no device, dump zeros
 """
 
+import sys
+import os
 import argparse
 import time
 
 import numpy as np
+
+#sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from g1_teleop import OculusInterface
 

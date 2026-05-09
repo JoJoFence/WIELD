@@ -230,14 +230,40 @@ def main():
     # ---- MuJoCo passive viewer (mirror only, no physics step) ----
     viewer = None
     mirror_data = None
+    # if not args.no_render:
+    #     import mujoco.viewer
+    #     # Reuse the kinematics module's MjModel/MjData. The viewer reads
+    #     # data.qpos every sync(); we just write into it from the real
+    #     # robot's state. Never call mj_step.
+    #     viewer = mujoco.viewer.launch_passive(kin.model, kin.data)
+    #     mirror_data = kin.data
+    #     print("[deploy_real] mirror viewer launched.", flush=True)
+
     if not args.no_render:
         import mujoco.viewer
-        # Reuse the kinematics module's MjModel/MjData. The viewer reads
-        # data.qpos every sync(); we just write into it from the real
-        # robot's state. Never call mj_step.
-        viewer = mujoco.viewer.launch_passive(kin.model, kin.data)
-        mirror_data = kin.data
+        # Load a fresh full-robot model purely for visualization.
+        # Do NOT reuse kin.model (reduced kinematics) or kin.data (written
+        # by obs_builder every step from a different thread).
+        _mirror_model = mujoco.MjModel.from_xml_path(mjcf)
+        _mirror_data  = mujoco.MjData(_mirror_model)
+
+        # Build BFS→qpos/qvel index arrays for the MIRROR model by joint name,
+        # so we're immune to G1Kinematics using a different joint numbering.
+        _mirror_bfs_to_qpos = np.array(
+            [_mirror_model.joint(n).qposadr[0] for n in runner.joint_order_bfs],
+            dtype=np.int32,
+        )
+        _mirror_bfs_to_qvel = np.array(
+            [_mirror_model.joint(n).dofadr[0]  for n in runner.joint_order_bfs],
+            dtype=np.int32,
+        )
+
+        viewer      = mujoco.viewer.launch_passive(_mirror_model, _mirror_data)
+        mirror_data = _mirror_data
         print("[deploy_real] mirror viewer launched.", flush=True)
+    else:
+        _mirror_model = _mirror_bfs_to_qpos = _mirror_bfs_to_qvel = None
+
 
     # ---- Safe-neutral palm poses (palms at default arm pose) ----
     # These anchor BOTH the Quest reference (so each recalibrate snaps the
@@ -278,13 +304,18 @@ def main():
             state = bridge.get_state()
 
             # 2. Mirror viewer — write robot state into MuJoCo qpos for display
+            # if mirror_data is not None:
+            #     # Body joints (BFS -> MJCF qpos)
+            #     mirror_data.qpos[kin._bfs_to_qpos] = state.joint_pos_bfs
+            #     mirror_data.qvel[kin._bfs_to_qvel] = state.joint_vel_bfs
+            #     # Floating base — robot doesn't know world pos, so just
+            #     # show a fixed identity pose (kinematics already clamps it).
+            #     mujoco.mj_kinematics(kin.model, mirror_data)
+            #     viewer.sync()
             if mirror_data is not None:
-                # Body joints (BFS -> MJCF qpos)
-                mirror_data.qpos[kin._bfs_to_qpos] = state.joint_pos_bfs
-                mirror_data.qvel[kin._bfs_to_qvel] = state.joint_vel_bfs
-                # Floating base — robot doesn't know world pos, so just
-                # show a fixed identity pose (kinematics already clamps it).
-                mujoco.mj_kinematics(kin.model, mirror_data)
+                mirror_data.qpos[_mirror_bfs_to_qpos] = state.joint_pos_bfs   # was kin._bfs_to_qpos
+                mirror_data.qvel[_mirror_bfs_to_qvel] = state.joint_vel_bfs   # was kin._bfs_to_qvel
+                mujoco.mj_kinematics(_mirror_model, mirror_data)               # was kin.model
                 viewer.sync()
 
             # 3. Quest

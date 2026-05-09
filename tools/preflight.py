@@ -94,7 +94,7 @@ def check_joint_enumeration(low_state) -> tuple[int, list[float]]:
     for i in range(SDK_NUM_MOTORS):
         ms = motor_state[i]
         name = SDK_JOINT_NAMES[i] if i < len(SDK_JOINT_NAMES) else "(unmapped)"
-        temp = float(ms.temperature) if hasattr(ms, "temperature") else float("nan")
+        temp = float(ms.temperature[0]) if hasattr(ms, "temperature") else float("nan")
         print(f"  {i:>3}  {name:<32}  {qs[i]:>+10.3f}  {temp:>10.1f}", flush=True)
 
     print(
