@@ -423,6 +423,23 @@ def main():
             # 9. Update last_action for next obs
             obs_builder.update_last_action(action)
 
+            # 9b. Diagnostics every 50 steps so we can see what teleop is doing
+            if step_idx % 50 == 0:
+                # Current right palm in body frame via FK on the latest joint
+                # state (re-using obs_builder's kin to avoid touching kin.data
+                # under the viewer's nose).
+                eng = "ENG" if cmd["engaged"] else "---"
+                rt = right_target[:3]
+                # |err| between commanded right target and where the robot
+                # actually is right now (FK on current joint state).
+                kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
+                cur_pos, _, _ = kin.body_pose_b("right_gripper_mount")
+                err = float(np.linalg.norm(cur_pos - rt))
+                print(f"[step {step_idx:5d}] [{eng}] mode={res.mode.name} "
+                      f"target_b=({rt[0]:+.3f},{rt[1]:+.3f},{rt[2]:+.3f}) "
+                      f"palm_b=({cur_pos[0]:+.3f},{cur_pos[1]:+.3f},{cur_pos[2]:+.3f}) "
+                      f"|err|={err:.3f} grip={grip_right:.2f}", flush=True)
+
             step_idx += 1
 
             # 10. Pacing + watchdog
