@@ -38,6 +38,13 @@ def main():
                         "flag and stalls without it, the breakage is in DDS init "
                         "rather than persistent runtime contention.")
     p.add_argument("--steps", type=int, default=2000)
+    # Load-simulating flags
+    p.add_argument("--get_state_each_step", action="store_true",
+                   help="Call bridge.get_state() each step (forces LowState read).")
+    p.add_argument("--publish_each_step", action="store_true",
+                   help="Call bridge.set_body_targets() each step (publishes LowCmd).")
+    p.add_argument("--policy_each_step", type=str, default=None,
+                   help="Path to deploy_artifacts dir; runs ONNX policy each step.")
     args = p.parse_args()
 
     # Use a valid SDK joint name list so the bridge constructor is happy.
@@ -84,6 +91,21 @@ def main():
         right_palm_quat_b=torch.tensor([[1.0, 0.0, 0.0, 0.0]]),
     )
 
+    # Optional: load ONNX policy to simulate per-step inference load
+    runner = None
+    dummy_targets = None
+    if args.policy_each_step:
+        from g1_deploy import ReachPolicyRunner
+        runner = ReachPolicyRunner.from_dir(args.policy_each_step,
+                                            providers=["CPUExecutionProvider"])
+        dummy_obs = np.zeros(runner.obs_dim, dtype=np.float32)
+        dummy_targets = runner.default_joint_pos.astype(np.float32)
+        print(f"[diag] policy loaded; obs_dim={runner.obs_dim} "
+              f"action_dim={runner.action_dim}", flush=True)
+    elif args.publish_each_step:
+        # Need targets for publish even without policy
+        dummy_targets = np.zeros(len(dummy_joint_order), dtype=np.float32)
+
     print("[diag] polling Quest. Move the RIGHT controller.", flush=True)
     last_pos = None
     n_changed = 0
@@ -91,6 +113,22 @@ def main():
     t0 = time.time()
     for i in range(args.steps):
         ctrl.step()
+        # Simulate deploy_real.py per-step work
+        if bridge is not None and args.get_state_each_step:
+            try:
+                _ = bridge.get_state()
+            except Exception as e:
+                if i == 0:
+                    print(f"[diag] get_state failed: {e}", flush=True)
+        if runner is not None:
+            action = runner.act(dummy_obs)
+            dummy_targets = runner.action_to_joint_targets(action)
+        if bridge is not None and args.publish_each_step and dummy_targets is not None:
+            try:
+                bridge.set_body_targets(dummy_targets)
+            except Exception as e:
+                if i == 0:
+                    print(f"[diag] set_body_targets failed: {e}", flush=True)
         # Reach into the internal side-state to see the truly raw Quest pos
         raw = getattr(ctrl._right, "last_raw_quest_pos", None)
         if raw is None:
