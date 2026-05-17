@@ -66,6 +66,9 @@ def parse_args():
                    help="Hand motion → robot palm motion scale (default 1:1).")
     p.add_argument("--headset_orientation", type=str, default="facing_operator",
                    choices=["on_head", "facing_operator"])
+    p.add_argument("--enable_left", action="store_true",
+                   help="Bimanual: drive the left arm from the left Quest "
+                        "controller. Each side has its own deadman.")
     # Safety
     p.add_argument("--max_delta_per_step", type=float, default=0.10,
                    help="More conservative than sim's 0.15 — real motors hit stops harder.")
@@ -187,7 +190,7 @@ def main():
         ip_address=args.quest_ip,
         position_scale=args.position_scale,
         use_right=True,
-        use_left=False,
+        use_left=args.enable_left,
         deadman_threshold=deadman_threshold,
         headset_orientation=args.headset_orientation,
     )
@@ -274,14 +277,18 @@ def main():
     sn_rp_pos, sn_rp_quat, _ = kin.body_pose_b("right_gripper_mount")
     safe_left_pose = np.concatenate([sn_lp_pos, sn_lp_quat]).astype(np.float32)
     safe_right_pose = np.concatenate([sn_rp_pos, sn_rp_quat]).astype(np.float32)
-    left_target_pose_held = safe_left_pose.copy()
 
     import torch
-    ctrl.calibrate(
+    calib_kwargs = dict(
         right_palm_pos_b=torch.from_numpy(safe_right_pose[:3]).unsqueeze(0),
         right_palm_quat_b=torch.from_numpy(safe_right_pose[3:]).unsqueeze(0),
     )
-    print(f"[deploy_real] calibrated. safe-neutral right palm = {sn_rp_pos.round(3)}",
+    if args.enable_left:
+        calib_kwargs["left_palm_pos_b"] = torch.from_numpy(safe_left_pose[:3]).unsqueeze(0)
+        calib_kwargs["left_palm_quat_b"] = torch.from_numpy(safe_left_pose[3:]).unsqueeze(0)
+    ctrl.calibrate(**calib_kwargs)
+    print(f"[deploy_real] calibrated. safe-neutral right palm = {sn_rp_pos.round(3)}"
+          + (f"  left palm = {sn_lp_pos.round(3)}" if args.enable_left else ""),
           flush=True)
 
     rec.start()
@@ -295,6 +302,7 @@ def main():
     estop_active_prev = False
     estop_t = 0.0
     estop_start_target_right = None
+    estop_start_target_left = None
 
     try:
         while True:
@@ -321,23 +329,29 @@ def main():
             # 3. Quest
             cmd = ctrl.step()
             if cmd["recalibrate_requested"]:
-                # Recenter to safe-neutral; see deploy_sim for the rationale.
-                ctrl.calibrate(
-                    right_palm_pos_b=torch.from_numpy(safe_right_pose[:3]).unsqueeze(0),
-                    right_palm_quat_b=torch.from_numpy(safe_right_pose[3:]).unsqueeze(0),
-                )
+                # Recenter both arms to safe-neutral.
+                ctrl.calibrate(**calib_kwargs)
                 if ctrl._right.is_calibrated():
                     print("[deploy_real] recalibrated. robot snapping to safe-neutral.",
                           flush=True)
                 else:
-                    print("[deploy_real] WARNING: recalibrate ignored — Quest right "
-                          "controller wasn't tracked.", flush=True)
+                    print("[deploy_real] WARNING: recalibrate ignored — Quest "
+                          "controllers weren't tracked.", flush=True)
 
             right_target = np.concatenate([
                 cmd["right_target_pos_b"][0].numpy(),
                 cmd["right_target_quat_b"][0].numpy(),
             ]).astype(np.float32)
             grip_right = float(cmd["right_grip"][0])
+            if args.enable_left:
+                left_target = np.concatenate([
+                    cmd["left_target_pos_b"][0].numpy(),
+                    cmd["left_target_quat_b"][0].numpy(),
+                ]).astype(np.float32)
+                grip_left = float(cmd["left_grip"][0])
+            else:
+                left_target = safe_left_pose.copy()
+                grip_left = 0.0
 
             # ESTOP target-pose override. Same logic as deploy_sim — we keep
             # the policy in the loop and just steer its target toward the
@@ -346,6 +360,7 @@ def main():
             estop_active = safety.mode in (SafetyMode.ESTOP_RAMPING, SafetyMode.ESTOP_HELD)
             if estop_active and not estop_active_prev:
                 estop_start_target_right = right_target.copy()
+                estop_start_target_left = left_target.copy()
                 estop_t = 0.0
             elif estop_active:
                 estop_t += bridge.dt_policy
@@ -353,14 +368,14 @@ def main():
             if safety.mode == SafetyMode.ESTOP_RAMPING:
                 alpha = min(1.0, estop_t / args.estop_ramp_s)
                 right_target = (1.0 - alpha) * estop_start_target_right + alpha * safe_right_pose
+                left_target  = (1.0 - alpha) * estop_start_target_left  + alpha * safe_left_pose
                 grip_right = 0.0
-                left_pose_for_obs = (1.0 - alpha) * left_target_pose_held + alpha * safe_left_pose
+                grip_left  = 0.0
             elif safety.mode == SafetyMode.ESTOP_HELD:
                 right_target = safe_right_pose
+                left_target  = safe_left_pose
                 grip_right = 0.0
-                left_pose_for_obs = safe_left_pose
-            else:
-                left_pose_for_obs = left_target_pose_held
+                grip_left  = 0.0
 
             estop_active_prev = estop_active
 
@@ -371,7 +386,7 @@ def main():
                 joint_vel_bfs=state.joint_vel_bfs,
                 base_quat_w=state.base_quat_w,
                 base_ang_vel_b=state.base_ang_vel_b,
-                left_target_pose_b=left_pose_for_obs,
+                left_target_pose_b=left_target,
                 right_target_pose_b=right_target,
             )
 
@@ -398,7 +413,7 @@ def main():
 
             # 7. Send to robot
             bridge.set_body_targets(joint_targets)
-            bridge.set_gripper_targets(grip_left=0.0, grip_right=grip_right)
+            bridge.set_gripper_targets(grip_left=grip_left, grip_right=grip_right)
 
             # 8. Record demo (only NORMAL mode)
             recordable = (res.mode == SafetyMode.NORMAL) and not cmd["paused"] and cmd["engaged"]
@@ -425,20 +440,22 @@ def main():
 
             # 9b. Diagnostics every 50 steps so we can see what teleop is doing
             if step_idx % 50 == 0:
-                # Current right palm in body frame via FK on the latest joint
-                # state (re-using obs_builder's kin to avoid touching kin.data
-                # under the viewer's nose).
-                eng = "ENG" if cmd["engaged"] else "---"
-                rt = right_target[:3]
-                # |err| between commanded right target and where the robot
-                # actually is right now (FK on current joint state).
                 kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
-                cur_pos, _, _ = kin.body_pose_b("right_gripper_mount")
-                err = float(np.linalg.norm(cur_pos - rt))
-                print(f"[step {step_idx:5d}] [{eng}] mode={res.mode.name} "
-                      f"target_b=({rt[0]:+.3f},{rt[1]:+.3f},{rt[2]:+.3f}) "
-                      f"palm_b=({cur_pos[0]:+.3f},{cur_pos[1]:+.3f},{cur_pos[2]:+.3f}) "
-                      f"|err|={err:.3f} grip={grip_right:.2f}", flush=True)
+                rt = right_target[:3]
+                cur_r, _, _ = kin.body_pose_b("right_gripper_mount")
+                err_r = float(np.linalg.norm(cur_r - rt))
+                eng_r = "R" if cmd["engaged_right"] else "-"
+                msg = (f"[step {step_idx:5d}] mode={res.mode.name} "
+                       f"R[{eng_r}] tgt=({rt[0]:+.3f},{rt[1]:+.3f},{rt[2]:+.3f}) "
+                       f"|err|={err_r:.3f} grip={grip_right:.2f}")
+                if args.enable_left:
+                    lt = left_target[:3]
+                    cur_l, _, _ = kin.body_pose_b("left_gripper_mount")
+                    err_l = float(np.linalg.norm(cur_l - lt))
+                    eng_l = "L" if cmd["engaged_left"] else "-"
+                    msg += (f"  L[{eng_l}] tgt=({lt[0]:+.3f},{lt[1]:+.3f},{lt[2]:+.3f}) "
+                            f"|err|={err_l:.3f} grip={grip_left:.2f}")
+                print(msg, flush=True)
 
             step_idx += 1
 

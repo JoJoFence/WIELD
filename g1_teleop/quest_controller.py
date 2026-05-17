@@ -426,11 +426,13 @@ class QuestController:
         # Button handling
         recalibrate = bool(frame.button_A)
         estop_requested = bool(frame.button_Y)
-        # Deadman engage: right grip side-button (analog 0..1) over threshold.
-        # When False, the deploy loop is expected to hold last-safe target.
-        # Use >= so that threshold=0 means "always engaged" (the standard
-        # way to disable the deadman, e.g., for stub testing).
-        engaged = bool(frame.right_grip >= self.cfg.deadman_threshold)
+        # Per-side deadman engage. Each arm is independently activated by
+        # its own controller's grip side-button. Releasing one side freezes
+        # only that arm — important for bimanual (e.g., hand off an object
+        # from right to left without the left arm wandering).
+        # >= so threshold=0 means "always engaged" (stub testing).
+        engaged_right = bool(frame.right_grip >= self.cfg.deadman_threshold)
+        engaged_left = bool(frame.left_grip >= self.cfg.deadman_threshold)
         if frame.button_B:
             self._paused = True
         # Right joystick press = resume from soft pause. Does NOT clear an
@@ -439,22 +441,22 @@ class QuestController:
         if frame.button_RJ:
             self._paused = False
 
-        # Freeze target poses upstream when the operator isn't actively
-        # engaged. Critical: we DO NOT freeze joint targets — the policy
-        # still runs every step on the (now stationary) target, keeping
-        # the robot's active balance intact. Freezing joint targets
-        # downstream would let the soft-gain humanoid collapse statically.
-        freeze_targets = self._paused or (not engaged)
+        # Freeze target poses upstream when the operator isn't engaged.
+        # Per-side: freezing only affects the released arm. Critical: we
+        # DO NOT freeze joint targets — the policy still runs every step
+        # on the stationary target so the robot keeps active-balancing.
+        freeze_right = self._paused or (not engaged_right)
+        freeze_left = self._paused or (not engaged_left)
 
         right_pos, right_quat, right_grip = self._update_side(
             self._right, frame.right_pose,
             grip=frame.right_trigger if self.cfg.grip_source == "trigger" else frame.right_grip,
-            freeze=freeze_targets,
+            freeze=freeze_right,
         )
         left_pos, left_quat, left_grip = self._update_side(
             self._left, frame.left_pose,
             grip=frame.left_trigger if self.cfg.grip_source == "trigger" else frame.left_grip,
-            freeze=freeze_targets,
+            freeze=freeze_left,
         )
 
         # Joystick → root velocity command (vx, vy, yaw). Linear-only for
@@ -482,7 +484,9 @@ class QuestController:
             "left_grip": _t(np.array([left_grip], dtype=np.float32), ()).expand(N).clone(),
             "root_vel_cmd": _t(root_vel, (3,)),
             "paused": self._paused,
-            "engaged": engaged,
+            "engaged": engaged_right or engaged_left,
+            "engaged_right": engaged_right,
+            "engaged_left": engaged_left,
             "recalibrate_requested": recalibrate,
             "estop_requested": estop_requested,
             "resume_requested": bool(frame.button_RJ),
@@ -574,15 +578,21 @@ class QuestController:
             return side.last_target_pos_b, side.last_target_quat_b, grip
 
         # ---- Frozen (deadman released / paused / tracking lost) ----
-        # Hold last target. CRITICAL: also keep ref_quest tracking the
-        # current Quest pose so that when active teleop resumes (re-engage),
-        # delta = quest_now - ref_quest = zero. Without this, every
-        # disengage/re-engage cycle injects a "snap" because the operator's
-        # hand has wandered while disengaged.
+        # Hold last target. CRITICAL: keep BOTH references re-anchored so
+        # that when active teleop resumes (re-engage):
+        #   ref_quest = current quest pose  → delta = 0
+        #   ref_palm  = current target pose → base = where the arm is now
+        # so target = base + delta = current arm pose (no snap). Without
+        # the ref_palm re-anchor, the arm jumps back to wherever the
+        # original calibration palm was — exactly the bug we hit when
+        # moving the arm, releasing deadman, then re-engaging.
         if quest_pose is None or freeze:
             if cur_pos is not None and cur_quat is not None:
                 side.ref_quest_pos = cur_pos.copy()
                 side.ref_quest_quat = cur_quat.copy()
+            if side.last_target_pos_b is not None and side.last_target_quat_b is not None:
+                side.ref_palm_pos_b = side.last_target_pos_b.copy()
+                side.ref_palm_quat_b = side.last_target_quat_b.copy()
             return side.last_target_pos_b.copy(), side.last_target_quat_b.copy(), side.last_grip
 
         # ---- Compute target ----
