@@ -40,43 +40,43 @@ def main():
     p.add_argument("--steps", type=int, default=2000)
     args = p.parse_args()
 
+    # Use a valid SDK joint name list so the bridge constructor is happy.
+    # We never actually publish targets here.
+    from g1_deploy.robot_bridge import SDK_JOINT_NAMES
+    dummy_joint_order = list(SDK_JOINT_NAMES)
+
+    def _make_bridge():
+        from g1_deploy import G1RobotBridge
+        b = G1RobotBridge(
+            joint_order_bfs=dummy_joint_order,
+            network_interface=args.network,
+            enable_left_gripper=False,
+            enable_right_gripper=False,
+        )
+        if args.wait_state:
+            b.wait_until_ready(timeout_s=10.0)
+        return b
+
+    def _make_quest():
+        return QuestController(
+            QuestControllerCfg(use_right=True, use_left=False,
+                               deadman_threshold=0.0),
+            num_envs=1, device="cpu",
+        )
+
     bridge = None
     if args.quest_first:
         print("[diag] init Quest FIRST", flush=True)
-        ctrl = QuestController(
-            QuestControllerCfg(use_right=True, use_left=False,
-                               deadman_threshold=0.0),
-            num_envs=1, device="cpu",
-        )
+        ctrl = _make_quest()
         if not args.no_bridge:
             print(f"[diag] init G1RobotBridge on {args.network}...", flush=True)
-            from g1_deploy import G1RobotBridge
-            bridge = G1RobotBridge(
-                joint_order_bfs=["pelvis"],  # dummy; we won't use targets
-                network_interface=args.network,
-                enable_left_gripper=False,
-                enable_right_gripper=False,
-            )
-            if args.wait_state:
-                bridge.wait_until_ready(timeout_s=10.0)
+            bridge = _make_bridge()
     else:
         if not args.no_bridge:
             print(f"[diag] init G1RobotBridge on {args.network}...", flush=True)
-            from g1_deploy import G1RobotBridge
-            bridge = G1RobotBridge(
-                joint_order_bfs=["pelvis"],  # dummy
-                network_interface=args.network,
-                enable_left_gripper=False,
-                enable_right_gripper=False,
-            )
-            if args.wait_state:
-                bridge.wait_until_ready(timeout_s=10.0)
+            bridge = _make_bridge()
         print("[diag] init Quest", flush=True)
-        ctrl = QuestController(
-            QuestControllerCfg(use_right=True, use_left=False,
-                               deadman_threshold=0.0),
-            num_envs=1, device="cpu",
-        )
+        ctrl = _make_quest()
 
     # Calibrate against arbitrary identity so step() works
     ctrl.calibrate(
