@@ -165,6 +165,7 @@ class G1RobotBridge:
         gripper_kd: float = GRIPPER_KD,
         enable_left_gripper: bool = True,
         enable_right_gripper: bool = True,
+        release_high_level_control: bool = True,
     ):
         # ---- Lazy import — keeps package importable on machines without SDK ----
         try:
@@ -214,6 +215,46 @@ class G1RobotBridge:
 
         # Initialize DDS once globally.
         ChannelFactoryInitialize(domain_id, network_interface)
+
+        # Release the onboard high-level controller. Without this, the G1
+        # ignores our LowCmd publishes entirely (any high-level mode like
+        # "ai_sport" / locomotion / damp owns the joints and our writes
+        # are swallowed). We always call this; ReleaseMode is idempotent
+        # when no mode is active.
+        if release_high_level_control:
+            try:
+                from unitree_sdk2py.comm.motion_switcher.motion_switcher_client import (  # type: ignore
+                    MotionSwitcherClient,
+                )
+                ms = MotionSwitcherClient()
+                ms.SetTimeout(5.0)
+                ms.Init()
+                _, info = ms.CheckMode()
+                active = (info or {}).get("name", "")
+                if active:
+                    print(f"[G1RobotBridge] high-level mode '{active}' active; "
+                          "releasing.", flush=True)
+                    ms.ReleaseMode()
+                    # Poll until released or timeout. Don't proceed until the
+                    # robot really gives us the joints.
+                    t0 = time.time()
+                    while time.time() - t0 < 3.0:
+                        _, info = ms.CheckMode()
+                        if not (info or {}).get("name", ""):
+                            break
+                        time.sleep(0.05)
+                    else:
+                        print("[G1RobotBridge] WARNING: ReleaseMode did not clear "
+                              "the active mode within 3s. LowCmd may still be "
+                              "ignored.", flush=True)
+                    print("[G1RobotBridge] high-level mode released.", flush=True)
+                else:
+                    print("[G1RobotBridge] no high-level mode active; LowCmd is "
+                          "already accepted.", flush=True)
+            except Exception as e:
+                print(f"[G1RobotBridge] WARNING: could not release high-level "
+                      f"mode ({e!r}). If the robot ignores commands, you may "
+                      "need to release via the controller (L2+B).", flush=True)
 
         # Body joint maps.
         self.joint_order_bfs = list(joint_order_bfs)
