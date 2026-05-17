@@ -274,6 +274,12 @@ class G1RobotBridge:
         self._state_lock = threading.Lock()
         self._latest_lowstate = None  # raw msg, may be None until first arrival
         self._first_state_t = None
+        # mode_machine is the robot firmware's current "machine mode" — every
+        # LowCmd we publish MUST echo back the value reported in LowState or
+        # the robot silently drops the command. Captured in _on_lowstate from
+        # the first state we see.
+        self._mode_machine = 0
+        self._mode_machine_captured = False
 
         # Body sub/pub.
         self._lowstate_sub = ChannelSubscriber("rt/lowstate", HgLowState_)
@@ -343,6 +349,9 @@ class G1RobotBridge:
             self._latest_lowstate = msg
             if self._first_state_t is None:
                 self._first_state_t = time.time()
+            if not self._mode_machine_captured:
+                self._mode_machine = int(msg.mode_machine)
+                self._mode_machine_captured = True
 
     def _on_left_grip_state(self, msg):
         if len(msg.states) > 0:
@@ -381,6 +390,8 @@ class G1RobotBridge:
         """Send several damped commands so the robot coasts after we exit."""
         if self._closed:
             return
+        self._lowcmd.mode_pr = 0
+        self._lowcmd.mode_machine = self._mode_machine
         for i in range(SDK_NUM_MOTORS):
             self._lowcmd.motor_cmd[i].q = 0.0
             self._lowcmd.motor_cmd[i].dq = 0.0
@@ -467,6 +478,12 @@ class G1RobotBridge:
             self._sdk_to_bfs = np.empty(SDK_NUM_MOTORS, dtype=np.int32)
             for bfs_i, sdk_i in enumerate(self._bfs_to_sdk):
                 self._sdk_to_bfs[sdk_i] = bfs_i
+
+        # Top-level mode fields. mode_pr=0 = pitch/roll (per-axis) joints,
+        # which matches our trained policy. mode_machine must echo whatever
+        # the firmware reported in LowState or the command is dropped.
+        self._lowcmd.mode_pr = 0
+        self._lowcmd.mode_machine = self._mode_machine
 
         for sdk_i in range(SDK_NUM_MOTORS):
             bfs_i = int(self._sdk_to_bfs[sdk_i])
