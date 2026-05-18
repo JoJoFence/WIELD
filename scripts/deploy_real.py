@@ -77,9 +77,9 @@ def parse_args():
     p.add_argument("--estop_ramp_s", type=float, default=2.5)
     p.add_argument("--watchdog_miss_threshold", type=int, default=5,
                    help="Aggressive on real robot — any sustained jitter triggers e-stop.")
-    p.add_argument("--start_in_estop", action="store_true",
-                   help="Boot into ESTOP_HELD so robot ramps to default before any policy "
-                        "commands. Operator must press resume to enter NORMAL. RECOMMENDED.")
+    # NOTE: startup ramp is now always-on — robot smoothly ramps from
+    # current pose to safe-neutral, then HOLDS until R-stick is pressed.
+    # No CLI flag for this since there's no good reason to disable it.
     # Recording / output
     p.add_argument("--demo_dir", type=str, default="demos_real")
     p.add_argument("--run_name", type=str, default=None)
@@ -332,11 +332,23 @@ def main():
     state = bridge.get_state()
     safety.seed(state.joint_pos_bfs)
 
-    if args.start_in_estop:
-        safety.request_estop("startup")
-        # Pre-load last_safe with current pose so the ramp starts smoothly.
-        print("[deploy_real] starting in ESTOP — robot will ramp to default. "
-              "Press R-stick to release.", flush=True)
+    # ALWAYS start with a smooth ramp from the robot's current EE pose to
+    # safe-neutral. Without this, the first policy step commands joint
+    # targets to reach safe-neutral immediately — even with the rate
+    # limiter, the robot snaps (5 rad/s peak under default settings).
+    # We compute current EE poses now via FK and feed them as the ESTOP
+    # ramp's start pose so the existing ESTOP_RAMPING machinery does the
+    # smooth interpolation for us. The operator must press R-stick to
+    # leave the post-ramp ESTOP_HELD state and begin teleop.
+    safety.request_estop("startup")
+    kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
+    _cur_rp_pos, _cur_rp_quat, _ = kin.body_pose_b("right_gripper_mount")
+    _cur_lp_pos, _cur_lp_quat, _ = kin.body_pose_b("left_gripper_mount")
+    startup_start_right = np.concatenate([_cur_rp_pos, _cur_rp_quat]).astype(np.float32)
+    startup_start_left  = np.concatenate([_cur_lp_pos, _cur_lp_quat]).astype(np.float32)
+    print(f"[deploy_real] startup ramp: arms will smoothly move from current "
+          f"pose to safe-neutral over {args.estop_ramp_s:.1f}s, then HOLD. "
+          "Press R-stick when ready to begin teleop.", flush=True)
 
     # ---- Demo recorder ----
     run_name = args.run_name or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
@@ -431,10 +443,15 @@ def main():
     miss_streak = 0
     last_logged_mode = None
     t_loop_target = bridge.dt_policy
-    estop_active_prev = False
+    # Pre-populate ESTOP transition state with our FK-based start poses so
+    # the first loop iteration ramps from CURRENT EE pose (not whatever
+    # QuestController initially emits, which is safe-neutral and would
+    # produce a zero-length ramp = the jolt we're trying to avoid).
+    estop_active_prev = True
     estop_t = 0.0
-    estop_start_target_right = None
-    estop_start_target_left = None
+    estop_start_target_right = startup_start_right.copy()
+    estop_start_target_left = startup_start_left.copy()
+    startup_ramp_cleared = False
 
     try:
         while True:
@@ -510,6 +527,18 @@ def main():
                 grip_left  = 0.0
 
             estop_active_prev = estop_active
+
+            # First time we enter ESTOP_HELD after the startup ramp finishes,
+            # clear the programmatic ESTOP flag so the operator's R-stick
+            # press is what actually moves us to NORMAL. Without this clear,
+            # `estop_active = button OR programmatic` stays True forever and
+            # R-stick never releases.
+            if (not startup_ramp_cleared
+                    and safety.mode == SafetyMode.ESTOP_HELD):
+                safety.clear_programmatic_estop()
+                startup_ramp_cleared = True
+                print("[deploy_real] startup ramp complete. Press R-stick to "
+                      "begin teleop.", flush=True)
 
             # 4. Build obs (pelvis frame). For real robot we have IMU but no
             # world position — base_quat from IMU is enough for the obs we need.
