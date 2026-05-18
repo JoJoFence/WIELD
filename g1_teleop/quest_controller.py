@@ -136,13 +136,14 @@ class QuestControllerCfg:
     you're aware that releasing the controller will cause the robot to
     track the controller's resting pose."""
 
-    workspace_pos_min: tuple[float, float, float] = (-0.10, -0.40, -0.30)
-    workspace_pos_max: tuple[float, float, float] = (0.55, 0.40, 0.55)
-    """Per-axis (xyz, pelvis frame) clamp on the right palm target before
-    it's emitted. Prevents Quest motion from commanding the policy to
-    targets outside its trained workspace, which is what causes the wild
-    arm motions when you reach far away from your body. Tune these
-    inward if you're seeing wild motion at the edges."""
+    workspace_pos_min: tuple[float, float, float] = (0.10, -0.30, -0.05)
+    workspace_pos_max: tuple[float, float, float] = (0.35,  0.30,  0.30)
+    """Per-axis (xyz, pelvis frame) clamp on the palm target before it's
+    emitted. CRITICAL safety knob: outside this box the whole-body reach
+    policy responds to "I can't reach that" by overextending the legs/
+    torso, which tips the robot. Conservative defaults assume a stationary
+    base; widen carefully and verify the robot stays upright at each new
+    bound. Old defaults (xmax=0.55) caused the forward-tip bug."""
 
     max_target_pos_delta_per_step: float = 0.03
     """Max per-step (20 ms) palm position delta in meters. 0.03 m/step =
@@ -490,6 +491,10 @@ class QuestController:
             "recalibrate_requested": recalibrate,
             "estop_requested": estop_requested,
             "resume_requested": bool(frame.button_RJ),
+            # Demo collection — caller is expected to edge-detect these
+            # (they're raw "is the button down this step" booleans).
+            "save_episode_requested": bool(frame.button_X),
+            "discard_episode_requested": bool(frame.button_LJ),
         }
 
     # ---------- Internal ----------

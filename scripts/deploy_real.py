@@ -69,6 +69,16 @@ def parse_args():
     p.add_argument("--enable_left", action="store_true",
                    help="Bimanual: drive the left arm from the left Quest "
                         "controller. Each side has its own deadman.")
+    p.add_argument("--workspace_xmin", type=float, default=0.10)
+    p.add_argument("--workspace_xmax", type=float, default=0.35)
+    p.add_argument("--workspace_ymin", type=float, default=-0.30)
+    p.add_argument("--workspace_ymax", type=float, default=0.30)
+    p.add_argument("--workspace_zmin", type=float, default=-0.05)
+    p.add_argument("--workspace_zmax", type=float, default=0.30)
+    p.add_argument("--max_tilt_deg", type=float, default=15.0,
+                   help="Auto-ESTOP if the pelvis pitches more than this many "
+                        "degrees (forward or back) from upright. Defense in "
+                        "depth against the policy overextending and tipping.")
     # Safety
     p.add_argument("--max_delta_per_step", type=float, default=0.10,
                    help="More conservative than sim's 0.15 — real motors hit stops harder.")
@@ -139,6 +149,11 @@ class EpisodeRecorder:
         self._frames: list[np.ndarray] = []
 
     def start(self):
+        self.buffers = {}
+        self._frames = []
+
+    def discard(self):
+        """Drop the current in-progress episode without saving."""
         self.buffers = {}
         self._frames = []
 
@@ -234,12 +249,16 @@ def _print_startup_banner(args, demo_dir, camera_active=False):
         "    R-B             soft hold (target latched at last value)",
         "    R-stick press   resume from soft hold / clear ESTOP_HELD",
         "    L-Y             HARD E-STOP (arms ramp to safe-neutral, hold)",
+        "    L-X             SAVE current episode as success -> start new",
+        "    L-stick press   DISCARD current episode -> start fresh",
         "",
         "  Demo collection workflow",
-        "    1. Bring arms to a comfortable neutral, press R-A to recalibrate.",
-        "    2. Hold grip(s) to engage. Move controllers to teleop the arm(s).",
-        "    3. Release grip(s) between demos — robot freezes at last target.",
-        "    4. Press Ctrl+C when done to save the recorded data.",
+        "    1. After startup ramp, press R-stick to enter NORMAL mode.",
+        "    2. Recenter (R-A), grip(s) engaged, perform ONE demo of the task.",
+        "    3. Release grip(s) at end of demo. If it went well: Left-X to save",
+        "       and start the next. If it went badly: Left-stick to discard.",
+        "    4. Reset the scene (move bottle to new start position) and repeat.",
+        "    5. Ctrl+C anytime — the in-progress episode is flushed on exit.",
         "",
         "  Recording",
     ]
@@ -308,6 +327,8 @@ def main():
         use_left=args.enable_left,
         deadman_threshold=deadman_threshold,
         headset_orientation=args.headset_orientation,
+        workspace_pos_min=(args.workspace_xmin, args.workspace_ymin, args.workspace_zmin),
+        workspace_pos_max=(args.workspace_xmax, args.workspace_ymax, args.workspace_zmax),
     )
     ctrl = QuestController(quest_cfg, num_envs=1, device="cpu")
 
@@ -452,6 +473,8 @@ def main():
     estop_start_target_right = startup_start_right.copy()
     estop_start_target_left = startup_start_left.copy()
     startup_ramp_cleared = False
+    save_btn_prev = False
+    discard_btn_prev = False
 
     try:
         while True:
@@ -459,6 +482,30 @@ def main():
 
             # 1. Read robot state
             state = bridge.get_state()
+
+            # 1b. Tilt watchdog — defense in depth against forward tipping
+            # if the policy/teleop commands a pose outside the trained
+            # envelope. Compute the world-up vector in the pelvis frame
+            # from the IMU quat; if the pelvis Z axis tilts more than
+            # max_tilt_deg from world up, trigger an ESTOP.
+            if not estop_active_prev:
+                q = state.base_quat_w  # wxyz
+                w, x, y, z = q
+                # world-frame z-axis of the body = third column of R(q):
+                # (2(xz+wy), 2(yz-wx), 1-2(x^2+y^2))
+                body_z_world = np.array([
+                    2.0 * (x * z + w * y),
+                    2.0 * (y * z - w * x),
+                    1.0 - 2.0 * (x * x + y * y),
+                ], dtype=np.float32)
+                # angle between body Z and world Z (up):
+                tilt_cos = float(np.clip(body_z_world[2], -1.0, 1.0))
+                tilt_deg = float(np.degrees(np.arccos(tilt_cos)))
+                if tilt_deg > args.max_tilt_deg:
+                    print(f"[tilt-watchdog] pelvis tilt {tilt_deg:.1f}° > "
+                          f"{args.max_tilt_deg:.1f}° -> requesting ESTOP",
+                          flush=True)
+                    safety.request_estop("tilt_watchdog")
 
             # 2. Mirror viewer — write robot state into MuJoCo qpos for display
             # if mirror_data is not None:
@@ -608,6 +655,29 @@ def main():
 
             # 9. Update last_action for next obs
             obs_builder.update_last_action(action)
+
+            # 9c. Demo collection: save/discard on edge-trigger.
+            # Press Left-X to save the current episode as success + start a
+            # new one. Press Left-stick to discard a bad take and start
+            # fresh. Edge-detect so a held button doesn't fire repeatedly.
+            save_req = cmd["save_episode_requested"]
+            discard_req = cmd["discard_episode_requested"]
+            if save_req and not save_btn_prev:
+                flushed = rec.flush()
+                if flushed:
+                    print(f"[demo] SAVED  -> {flushed}", flush=True)
+                else:
+                    print("[demo] save requested but episode was too short "
+                          "(<5 steps) — discarded instead.", flush=True)
+                rec.start()
+            elif discard_req and not discard_btn_prev:
+                n_steps = len(next(iter(rec.buffers.values()), []))
+                rec.discard()
+                print(f"[demo] DISCARDED  ({n_steps} steps thrown away). "
+                      "Reset the scene and try again.", flush=True)
+                rec.start()
+            save_btn_prev = save_req
+            discard_btn_prev = discard_req
 
             # 9b. Per-step diagnostics — commented out for normal operation.
             # Re-enable when debugging teleop chain (engaged state, target
