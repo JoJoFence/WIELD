@@ -84,6 +84,12 @@ def parse_args():
     p.add_argument("--demo_dir", type=str, default="demos_real")
     p.add_argument("--run_name", type=str, default=None)
     p.add_argument("--no_record", action="store_true")
+    p.add_argument("--no_camera", action="store_true",
+                   help="Skip ZED-M camera init/capture. Use when ZED isn't "
+                        "plugged in or for a state-only smoke test.")
+    p.add_argument("--camera_resolution", type=str, default="HD720",
+                   choices=["HD2K", "HD1080", "HD720", "VGA"])
+    p.add_argument("--camera_fps", type=int, default=30)
     # Visualization
     p.add_argument("--no_render", action="store_true",
                    help="Skip the MuJoCo mirror viewer (e.g., headless deploy).")
@@ -108,19 +114,46 @@ def _resolve_providers(arg):
 # ---- Episode recorder (clone of deploy_sim's; trivial dep avoidance) ----
 
 class EpisodeRecorder:
-    def __init__(self, out_dir):
+    """Per-episode buffers + mp4 writer.
+
+    State/action/timing fields go into a single .npz; video frames go into
+    a sibling .mp4 with the same stem. The npz stores a `frame_idx` array
+    so each (state, action) tuple can be linked back to its video frame.
+
+    A frame_idx of -1 means "no frame yet from the camera" (very first
+    steps before the ZED thread had produced anything).
+    """
+
+    def __init__(self, out_dir, video_fps: int = 50, video_size: tuple[int, int] | None = None):
         self.out_dir = out_dir
         if out_dir:
             os.makedirs(out_dir, exist_ok=True)
         self.buffers = {}
         self.episode_idx = 0
+        # mp4 settings — fps matches the policy loop, NOT the ZED native
+        # rate, because each appended frame corresponds to one policy step.
+        # When the camera is slower than the loop, frames repeat, which is
+        # the correct behavior for IL training.
+        self._video_fps = video_fps
+        self._video_size = video_size  # (W, H) or None until first frame
+        self._frames: list[np.ndarray] = []
 
     def start(self):
         self.buffers = {}
+        self._frames = []
 
-    def append(self, **kwargs):
+    def append(self, frame_bgr=None, **kwargs):
         for k, v in kwargs.items():
             self.buffers.setdefault(k, []).append(np.asarray(v))
+        # Frame buffer tracks one frame per step; -1 frame_idx means
+        # the camera had nothing yet.
+        if frame_bgr is not None:
+            self._frames.append(frame_bgr)
+            self.buffers.setdefault("frame_idx", []).append(
+                np.int32(len(self._frames) - 1)
+            )
+        else:
+            self.buffers.setdefault("frame_idx", []).append(np.int32(-1))
 
     def flush(self):
         if not self.out_dir or not self.buffers:
@@ -128,11 +161,35 @@ class EpisodeRecorder:
         steps = len(next(iter(self.buffers.values())))
         if steps < 5:
             return None
-        path = os.path.join(self.out_dir, f"episode_{self.episode_idx:04d}.npz")
+        stem = os.path.join(self.out_dir, f"episode_{self.episode_idx:04d}")
+        npz_path = stem + ".npz"
         arrays = {k: np.stack(v, axis=0) for k, v in self.buffers.items()}
-        np.savez_compressed(path, **arrays)
+        np.savez_compressed(npz_path, **arrays)
+
+        msg = f"{npz_path}  ({steps} steps)"
+        if self._frames:
+            mp4_path = stem + ".mp4"
+            try:
+                self._write_mp4(mp4_path)
+                msg += f"  +mp4 ({len(self._frames)} frames)"
+            except Exception as e:
+                msg += f"  (mp4 write failed: {e!r})"
+
         self.episode_idx += 1
-        return f"{path}  ({steps} steps)"
+        return msg
+
+    def _write_mp4(self, path):
+        import cv2
+        h, w = self._frames[0].shape[:2]
+        # mp4v fourcc is the most portable across OpenCV builds. If you
+        # have ffmpeg-backed cv2, 'avc1' or 'h264' give better compression.
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter(path, fourcc, self._video_fps, (w, h))
+        if not writer.isOpened():
+            raise RuntimeError("cv2.VideoWriter failed to open " + path)
+        for f in self._frames:
+            writer.write(f)
+        writer.release()
 
 
 def _world_to_base_pose(pos_w, quat_w, base_pos_w, base_quat_w):
@@ -151,6 +208,64 @@ def _world_to_base_pose(pos_w, quat_w, base_pos_w, base_quat_w):
         w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
     ], dtype=quat_w.dtype)
     return pos_b, quat_b
+
+
+def _print_startup_banner(args, demo_dir, camera_active=False):
+    bimanual = args.enable_left
+    bar = "=" * 72
+    lines = [
+        "",
+        bar,
+        "  WIELD — Quest teleop demo collection",
+        bar,
+        "",
+        "  Controls",
+        "    R-grip (side)   hold to engage RIGHT arm teleop (deadman)",
+    ]
+    if bimanual:
+        lines.append("    L-grip (side)   hold to engage LEFT arm teleop (deadman)")
+    lines += [
+        "    R-trigger       right gripper (analog, 1.0 = closed)",
+    ]
+    if bimanual:
+        lines.append("    L-trigger       left gripper (analog, 1.0 = closed)")
+    lines += [
+        "    R-A             recalibrate (snap arms back to safe-neutral pose)",
+        "    R-B             soft hold (target latched at last value)",
+        "    R-stick press   resume from soft hold / clear ESTOP_HELD",
+        "    L-Y             HARD E-STOP (arms ramp to safe-neutral, hold)",
+        "",
+        "  Demo collection workflow",
+        "    1. Bring arms to a comfortable neutral, press R-A to recalibrate.",
+        "    2. Hold grip(s) to engage. Move controllers to teleop the arm(s).",
+        "    3. Release grip(s) between demos — robot freezes at last target.",
+        "    4. Press Ctrl+C when done to save the recorded data.",
+        "",
+        "  Recording",
+    ]
+    if args.no_record:
+        lines.append("    DISABLED (--no_record). Use this for warm-up runs.")
+    else:
+        lines.append(f"    -> {demo_dir}")
+        lines.append("    Only steps where mode=NORMAL, deadman engaged, and not paused")
+        lines.append("    are appended. ESTOP / paused / disengaged frames are skipped.")
+        lines.append(f"    Camera: {'ZED-M left RGB @ ~30 Hz -> .mp4' if camera_active else 'DISABLED (state-only npz)'}")
+        lines.append("")
+        lines.append("  Pilot task — water bottle -> red plate")
+        lines.append("    Plate fixed at ~(0.40, +0.12, 0.78) body frame (right of center).")
+        lines.append("    Bottle start: vary within ~(x=0.30-0.40, y=-0.15 to -0.05).")
+        lines.append("    Target ~30 demos, light/empty bottle for the first pass.")
+        lines.append("    Success = bottle ends roughly upright on the plate.")
+    lines += [
+        "",
+        "  Tips",
+        "    * Slow, deliberate motions reproduce better than fast ones.",
+        "    * If a demo goes wrong, release deadman, press R-A, try again.",
+        "    * Keep within the trained workspace (~0.4 m from each shoulder).",
+        bar,
+        "",
+    ]
+    print("\n".join(lines), flush=True)
 
 
 def main():
@@ -226,9 +341,27 @@ def main():
     # ---- Demo recorder ----
     run_name = args.run_name or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     demo_dir = None if args.no_record else os.path.join(args.demo_dir, run_name)
-    rec = EpisodeRecorder(demo_dir)
+    # Video fps matches the policy loop (50 Hz): each appended frame
+    # corresponds to one (state, action) tuple. Repeats are expected when
+    # the camera (30 Hz) is slower than the loop.
+    rec = EpisodeRecorder(demo_dir, video_fps=int(round(1.0 / bridge.dt_policy)))
     if demo_dir:
         print(f"[deploy_real] recording -> {demo_dir}", flush=True)
+
+    # ---- ZED-M camera ----
+    camera = None
+    if not args.no_camera:
+        try:
+            from g1_deploy.zed_camera import ZEDCamera
+            camera = ZEDCamera(resolution=args.camera_resolution, fps=args.camera_fps)
+            print(f"[deploy_real] ZED-M ready: {camera.width}x{camera.height}"
+                  f" @ {camera.fps_target} fps", flush=True)
+        except Exception as e:
+            print(f"[deploy_real] WARNING: camera init failed ({e!r}). "
+                  "Continuing without video — recorder will save state-only "
+                  "npz. Re-launch with --no_camera to silence this.",
+                  flush=True)
+            camera = None
 
     # ---- MuJoCo passive viewer (mirror only, no physics step) ----
     viewer = None
@@ -292,8 +425,7 @@ def main():
           flush=True)
 
     rec.start()
-    print("[deploy_real] running. R-A=recalibrate, R-B=hold, L-Y=ESTOP, R-stick=resume.",
-          flush=True)
+    _print_startup_banner(args, demo_dir, camera_active=camera is not None)
 
     step_idx = 0
     miss_streak = 0
@@ -418,13 +550,22 @@ def main():
             # 8. Record demo (only NORMAL mode)
             recordable = (res.mode == SafetyMode.NORMAL) and not cmd["paused"] and cmd["engaged"]
             if not args.no_record and recordable:
+                frame_bgr = None
+                if camera is not None:
+                    grabbed = camera.get_latest_frame()
+                    if grabbed is not None:
+                        frame_bgr, _, _ = grabbed
                 rec.append(
+                    frame_bgr=frame_bgr,
                     obs=obs,
                     action=action,
                     joint_targets=joint_targets,
                     right_target_pos_b=cmd["right_target_pos_b"][0].numpy(),
                     right_target_quat_b=cmd["right_target_quat_b"][0].numpy(),
                     right_grip=np.float32(grip_right),
+                    left_target_pos_b=cmd["left_target_pos_b"][0].numpy(),
+                    left_target_quat_b=cmd["left_target_quat_b"][0].numpy(),
+                    left_grip=np.float32(grip_left),
                     root_vel_cmd=cmd["root_vel_cmd"][0].numpy(),
                     pelvis_quat_w=state.base_quat_w,
                     base_ang_vel_b=state.base_ang_vel_b,
@@ -433,29 +574,32 @@ def main():
                     grip_left_pos=np.float32(state.grip_left_pos),
                     grip_right_pos=np.float32(state.grip_right_pos),
                     step_idx=np.int32(step_idx),
+                    timestamp=np.float64(time.time()),
                 )
 
             # 9. Update last_action for next obs
             obs_builder.update_last_action(action)
 
-            # 9b. Diagnostics every 50 steps so we can see what teleop is doing
-            if step_idx % 50 == 0:
-                kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
-                rt = right_target[:3]
-                cur_r, _, _ = kin.body_pose_b("right_gripper_mount")
-                err_r = float(np.linalg.norm(cur_r - rt))
-                eng_r = "R" if cmd["engaged_right"] else "-"
-                msg = (f"[step {step_idx:5d}] mode={res.mode.name} "
-                       f"R[{eng_r}] tgt=({rt[0]:+.3f},{rt[1]:+.3f},{rt[2]:+.3f}) "
-                       f"|err|={err_r:.3f} grip={grip_right:.2f}")
-                if args.enable_left:
-                    lt = left_target[:3]
-                    cur_l, _, _ = kin.body_pose_b("left_gripper_mount")
-                    err_l = float(np.linalg.norm(cur_l - lt))
-                    eng_l = "L" if cmd["engaged_left"] else "-"
-                    msg += (f"  L[{eng_l}] tgt=({lt[0]:+.3f},{lt[1]:+.3f},{lt[2]:+.3f}) "
-                            f"|err|={err_l:.3f} grip={grip_left:.2f}")
-                print(msg, flush=True)
+            # 9b. Per-step diagnostics — commented out for normal operation.
+            # Re-enable when debugging teleop chain (engaged state, target
+            # tracking, etc).
+            # if step_idx % 50 == 0:
+            #     kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
+            #     rt = right_target[:3]
+            #     cur_r, _, _ = kin.body_pose_b("right_gripper_mount")
+            #     err_r = float(np.linalg.norm(cur_r - rt))
+            #     eng_r = "R" if cmd["engaged_right"] else "-"
+            #     msg = (f"[step {step_idx:5d}] mode={res.mode.name} "
+            #            f"R[{eng_r}] tgt=({rt[0]:+.3f},{rt[1]:+.3f},{rt[2]:+.3f}) "
+            #            f"|err|={err_r:.3f} grip={grip_right:.2f}")
+            #     if args.enable_left:
+            #         lt = left_target[:3]
+            #         cur_l, _, _ = kin.body_pose_b("left_gripper_mount")
+            #         err_l = float(np.linalg.norm(cur_l - lt))
+            #         eng_l = "L" if cmd["engaged_left"] else "-"
+            #         msg += (f"  L[{eng_l}] tgt=({lt[0]:+.3f},{lt[1]:+.3f},{lt[2]:+.3f}) "
+            #                 f"|err|={err_l:.3f} grip={grip_left:.2f}")
+            #     print(msg, flush=True)
 
             step_idx += 1
 
@@ -488,6 +632,11 @@ def main():
         bridge.close()  # publishes damped commands so robot coasts
         if viewer is not None:
             viewer.close()
+        if camera is not None:
+            try:
+                camera.close()
+            except Exception:
+                pass
         print("[deploy_real] done.", flush=True)
 
 
