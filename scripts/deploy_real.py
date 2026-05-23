@@ -410,11 +410,22 @@ def main():
     # ---- Safety ----
     # Joint limits sourced from the MJCF (we trust the MJCF's jnt_range
     # since it tracks the real robot's URDF).
+    #
+    # In hierarchical mode the reach (whole-body) policy and the lower-body
+    # policy disagree on the default leg+waist pose. The safety ramp target
+    # must be the merged pose (legs/waist from lower-body default, arms from
+    # reach default) — otherwise an ESTOP would ramp the legs into a stance
+    # the running policies wouldn't keep them in.
     import mujoco
     tmp_model = mujoco.MjModel.from_xml_path(mjcf)
     lo, hi = joint_limits_from_mjcf(tmp_model, runner.joint_order_bfs)
+    if lower_runner is not None:
+        init_joint_pos_bfs = runner.default_joint_pos.copy()
+        init_joint_pos_bfs[lower_to_full_idx] = lower_runner.default_joint_pos
+    else:
+        init_joint_pos_bfs = runner.default_joint_pos
     safety = SafetyController(
-        default_joint_pos_bfs=runner.default_joint_pos,
+        default_joint_pos_bfs=init_joint_pos_bfs,
         joint_lower_limits_bfs=lo,
         joint_upper_limits_bfs=hi,
         max_delta_per_step=args.max_delta_per_step,

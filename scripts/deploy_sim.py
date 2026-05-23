@@ -224,10 +224,24 @@ def main():
         )
         print(f"[deploy_sim] lower-body policy: {args.lower_artifacts_dir}", flush=True)
 
+    # In hierarchical mode, the reach (whole-body) policy and the lower-body
+    # policy disagree on the default leg+waist pose (reach trained around a
+    # deep crouch hip=-0.31/knee=0.67/ankle=-0.36; lower-body around a
+    # shallower hip=-0.10/knee=0.30/ankle=-0.20). Initializing sim at the
+    # reach default would put the lower-body policy 0.2-0.4 rad out of its
+    # training distribution on EVERY leg joint at step 0 — it then commands
+    # its own default in a single step, causing collapse. Build a merged
+    # init pose: arms from reach default, legs+waist from lower-body default.
+    if lower_runner is not None:
+        init_joint_pos_bfs = runner.default_joint_pos.copy()
+        init_joint_pos_bfs[lower_to_full_idx] = lower_runner.default_joint_pos
+    else:
+        init_joint_pos_bfs = runner.default_joint_pos
+
     sim = G1MujocoSim(
         mjcf_path=mjcf,
         joint_order_bfs=runner.joint_order_bfs,
-        default_joint_pos_bfs=runner.default_joint_pos,
+        default_joint_pos_bfs=init_joint_pos_bfs,
         decimation=args.decimation,
     )
     kin = G1Kinematics(mjcf, joint_order_bfs=runner.joint_order_bfs)
@@ -262,9 +276,12 @@ def main():
               flush=True)
 
     # ---- Safety filter ----
+    # ESTOP ramp target must match where the policies actually want the
+    # robot to be — in hierarchical mode that's the merged pose (otherwise
+    # an estop would ramp the legs into the wrong stance).
     lo, hi = joint_limits_from_mjcf(sim.model, runner.joint_order_bfs)
     safety = SafetyController(
-        default_joint_pos_bfs=runner.default_joint_pos,
+        default_joint_pos_bfs=init_joint_pos_bfs,
         joint_lower_limits_bfs=lo,
         joint_upper_limits_bfs=hi,
         max_delta_per_step=args.max_delta_per_step,
