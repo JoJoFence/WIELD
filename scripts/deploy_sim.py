@@ -83,6 +83,12 @@ def parse_args():
                    help="Seconds to ramp from current pose to default on hard e-stop.")
     p.add_argument("--watchdog_miss_threshold", type=int, default=10,
                    help="Trigger e-stop after this many consecutive missed step deadlines.")
+    # Hierarchical mode — overlay separately-trained lower-body balance policy.
+    p.add_argument("--hierarchical", action="store_true",
+                   help="Run a lower-body balance policy on legs+waist while "
+                        "the arm reach policy drives the arms.")
+    p.add_argument("--lower_artifacts_dir", type=str,
+                   default="deploy_artifacts/lower_body_v1")
     return p.parse_args()
 
 
@@ -180,8 +186,43 @@ def main():
     runner = ReachPolicyRunner.from_dir(
         args.artifacts_dir, providers=_resolve_providers(args.policy_provider)
     )
-    print(f"[deploy_sim] policy: {args.artifacts_dir}", flush=True)
-    print(f"[deploy_sim] MJCF:   {mjcf}", flush=True)
+    print(f"[deploy_sim] arm policy: {args.artifacts_dir}", flush=True)
+    print(f"[deploy_sim] MJCF:       {mjcf}", flush=True)
+
+    # Optional hierarchical lower-body policy.
+    lower_runner = None
+    lower_to_full_idx = None
+    lower_obs_builder = None
+    if args.hierarchical:
+        import yaml
+        from g1_deploy.lower_body_policy import LowerBodyPolicyRunner
+        from g1_deploy.balance_obs_builder import BalanceObsBuilder
+        lower_runner = LowerBodyPolicyRunner.from_dir(
+            args.lower_artifacts_dir,
+            providers=_resolve_providers(args.policy_provider),
+        )
+        lower_to_full_idx = np.array(
+            [runner.joint_order_bfs.index(n) for n in lower_runner.joint_order_bfs],
+            dtype=np.int32,
+        )
+        with open(os.path.join(args.lower_artifacts_dir, "metadata.yaml")) as f:
+            _lm = yaml.safe_load(f)
+        _arm_names = _lm.get("arm_joint_order_bfs") or []
+        _default_arm = np.asarray(
+            _lm.get("default_arm_joint_pos_bfs") or [0.0] * 14, dtype=np.float32
+        )
+        arm_to_full_idx = np.array(
+            [runner.joint_order_bfs.index(n) for n in _arm_names], dtype=np.int32,
+        )
+        lower_obs_builder = BalanceObsBuilder(
+            leg_waist_joint_order_bfs=lower_runner.joint_order_bfs,
+            arm_joint_order_bfs=_arm_names,
+            default_leg_waist_pos_bfs=lower_runner.default_joint_pos,
+            default_arm_pos_bfs=_default_arm,
+            leg_waist_indices_in_full=lower_to_full_idx,
+            arm_indices_in_full=arm_to_full_idx,
+        )
+        print(f"[deploy_sim] lower-body policy: {args.lower_artifacts_dir}", flush=True)
 
     sim = G1MujocoSim(
         mjcf_path=mjcf,
@@ -378,6 +419,21 @@ def main():
             # 4. Run policy -> body action -> raw joint targets
             action = runner.act(obs)
             policy_targets = runner.action_to_joint_targets(action)
+
+            # Hierarchical: overlay lower-body balance policy on leg+waist slots.
+            if lower_runner is not None:
+                vel_cmd = cmd["root_vel_cmd"][0].numpy().astype(np.float32)
+                lower_obs = lower_obs_builder.build(
+                    joint_pos_bfs_full=state.joint_pos_bfs,
+                    joint_vel_bfs_full=state.joint_vel_bfs,
+                    base_quat_w=state.base_quat_w,
+                    base_ang_vel_b=state.base_ang_vel_b,
+                    velocity_command=vel_cmd,
+                )
+                lower_raw = lower_runner.act(lower_obs)
+                lower_targets = lower_runner.action_to_joint_targets(lower_raw)
+                policy_targets[lower_to_full_idx] = lower_targets
+                lower_obs_builder.update_last_action(lower_raw)
 
             # 5. Safety filter (clip + rate limit + ESTOP). We do NOT use
             # SafetyController's HOLD path — that would freeze joint targets

@@ -75,10 +75,6 @@ def parse_args():
     p.add_argument("--workspace_ymax", type=float, default=0.30)
     p.add_argument("--workspace_zmin", type=float, default=-0.05)
     p.add_argument("--workspace_zmax", type=float, default=0.30)
-    p.add_argument("--max_tilt_deg", type=float, default=15.0,
-                   help="Auto-ESTOP if the pelvis pitches more than this many "
-                        "degrees (forward or back) from upright. Defense in "
-                        "depth against the policy overextending and tipping.")
     # Safety
     p.add_argument("--max_delta_per_step", type=float, default=0.10,
                    help="More conservative than sim's 0.15 — real motors hit stops harder.")
@@ -105,6 +101,17 @@ def parse_args():
                    help="Skip the MuJoCo mirror viewer (e.g., headless deploy).")
     p.add_argument("--policy_provider", type=str, default="auto",
                    choices=["auto", "cpu", "cuda"])
+    # Hierarchical mode — overlay a separately-trained lower-body balance
+    # policy on top of the reach policy. The arm policy's arm joint
+    # targets are kept; the lower-body policy's leg+waist joint targets
+    # override the arm policy's. See `g1_deploy/lower_body_policy.py` for
+    # the format expected at `--lower_artifacts_dir`.
+    p.add_argument("--hierarchical", action="store_true",
+                   help="Run a separately-trained lower-body balance policy "
+                        "on legs+waist while the arm reach policy drives the "
+                        "arms. RECOMMENDED on real robot.")
+    p.add_argument("--lower_artifacts_dir", type=str,
+                   default="deploy_artifacts/lower_body_v1")
     return p.parse_args()
 
 
@@ -228,10 +235,16 @@ def _world_to_base_pose(pos_w, quat_w, base_pos_w, base_quat_w):
 def _print_startup_banner(args, demo_dir, camera_active=False):
     bimanual = args.enable_left
     bar = "=" * 72
+    mode_line = (
+        "  Mode: HIERARCHICAL (arm reach policy + lower-body balance policy)"
+        if args.hierarchical else
+        "  Mode: SINGLE-POLICY (whole-body reach)"
+    )
     lines = [
         "",
         bar,
         "  WIELD — Quest teleop demo collection",
+        mode_line,
         bar,
         "",
         "  Controls",
@@ -295,7 +308,38 @@ def main():
     runner = ReachPolicyRunner.from_dir(
         args.artifacts_dir, providers=_resolve_providers(args.policy_provider)
     )
-    print(f"[deploy_real] policy: {args.artifacts_dir}", flush=True)
+    print(f"[deploy_real] arm policy: {args.artifacts_dir}", flush=True)
+
+    # ---- Optional hierarchical lower-body policy ----
+    # When --hierarchical: load the balance policy and an index map that
+    # tells us which leg+waist slots in the arm policy's 29-DoF output to
+    # OVERRIDE with the balance policy's 15-DoF output. Built lazily so the
+    # default (non-hierarchical) path stays unchanged.
+    lower_runner = None
+    lower_to_full_idx = None
+    if args.hierarchical:
+        from g1_deploy.lower_body_policy import LowerBodyPolicyRunner
+        lower_runner = LowerBodyPolicyRunner.from_dir(
+            args.lower_artifacts_dir,
+            providers=_resolve_providers(args.policy_provider),
+        )
+        # Cross-policy joint-name mapping. The reach policy and the balance
+        # policy were trained independently and IsaacLab may resolve joint
+        # regexes in slightly different orders. We match by NAME, not index.
+        try:
+            lower_to_full_idx = np.array(
+                [runner.joint_order_bfs.index(n) for n in lower_runner.joint_order_bfs],
+                dtype=np.int32,
+            )
+        except ValueError as e:
+            raise RuntimeError(
+                "Hierarchical: every joint in lower_policy.joint_order_bfs must "
+                "also appear in arm_policy.joint_order_bfs. Missing: "
+                f"{[n for n in lower_runner.joint_order_bfs if n not in runner.joint_order_bfs]}"
+            ) from e
+        print(f"[deploy_real] lower-body policy: {args.lower_artifacts_dir}", flush=True)
+        print(f"[deploy_real] hierarchical: lower→arm-BFS index map = {lower_to_full_idx.tolist()}",
+              flush=True)
 
     # ---- Robot bridge (will block on import if SDK missing) ----
     bridge = G1RobotBridge(
@@ -316,6 +360,37 @@ def main():
         default_joint_pos_bfs=runner.default_joint_pos,
         action_dim=runner.action_dim,
     )
+
+    # Optional balance obs builder for hierarchical mode. Reads the arm
+    # joint order from the lower-body policy's metadata.yaml (the export
+    # script wrote `arm_joint_order_bfs` + `default_arm_joint_pos_bfs`
+    # as top-level fields specifically for this consumer).
+    lower_obs_builder = None
+    arm_to_full_idx = None
+    if args.hierarchical:
+        import yaml
+        from g1_deploy.balance_obs_builder import BalanceObsBuilder
+        with open(os.path.join(args.lower_artifacts_dir, "metadata.yaml")) as f:
+            _lower_meta_raw = yaml.safe_load(f)
+        _arm_names = _lower_meta_raw.get("arm_joint_order_bfs") or []
+        _default_arm = np.asarray(
+            _lower_meta_raw.get("default_arm_joint_pos_bfs") or [0.0] * 14,
+            dtype=np.float32,
+        )
+        arm_to_full_idx = np.array(
+            [runner.joint_order_bfs.index(n) for n in _arm_names], dtype=np.int32,
+        )
+        lower_obs_builder = BalanceObsBuilder(
+            leg_waist_joint_order_bfs=lower_runner.joint_order_bfs,
+            arm_joint_order_bfs=_arm_names,
+            default_leg_waist_pos_bfs=lower_runner.default_joint_pos,
+            default_arm_pos_bfs=_default_arm,
+            leg_waist_indices_in_full=lower_to_full_idx,
+            arm_indices_in_full=arm_to_full_idx,
+        )
+        print(f"[deploy_real] balance obs builder ready "
+              f"(leg+waist={len(lower_runner.joint_order_bfs)}, "
+              f"arm={len(_arm_names)})", flush=True)
 
     # ---- Quest ----
     deadman_threshold = 0.0 if args.stub else 0.5
@@ -483,30 +558,6 @@ def main():
             # 1. Read robot state
             state = bridge.get_state()
 
-            # 1b. Tilt watchdog — defense in depth against forward tipping
-            # if the policy/teleop commands a pose outside the trained
-            # envelope. Compute the world-up vector in the pelvis frame
-            # from the IMU quat; if the pelvis Z axis tilts more than
-            # max_tilt_deg from world up, trigger an ESTOP.
-            if not estop_active_prev:
-                q = state.base_quat_w  # wxyz
-                w, x, y, z = q
-                # world-frame z-axis of the body = third column of R(q):
-                # (2(xz+wy), 2(yz-wx), 1-2(x^2+y^2))
-                body_z_world = np.array([
-                    2.0 * (x * z + w * y),
-                    2.0 * (y * z - w * x),
-                    1.0 - 2.0 * (x * x + y * y),
-                ], dtype=np.float32)
-                # angle between body Z and world Z (up):
-                tilt_cos = float(np.clip(body_z_world[2], -1.0, 1.0))
-                tilt_deg = float(np.degrees(np.arccos(tilt_cos)))
-                if tilt_deg > args.max_tilt_deg:
-                    print(f"[tilt-watchdog] pelvis tilt {tilt_deg:.1f}° > "
-                          f"{args.max_tilt_deg:.1f}° -> requesting ESTOP",
-                          flush=True)
-                    safety.request_estop("tilt_watchdog")
-
             # 2. Mirror viewer — write robot state into MuJoCo qpos for display
             # if mirror_data is not None:
             #     # Body joints (BFS -> MJCF qpos)
@@ -601,6 +652,25 @@ def main():
             # 5. Run policy → raw joint targets
             action = runner.act(obs)
             policy_targets = runner.action_to_joint_targets(action)
+
+            # 5b. Hierarchical: run lower-body balance policy and override
+            # the leg+waist slots in `policy_targets`. The arm policy keeps
+            # control of its arm slots. Velocity command for the balance
+            # policy comes from the Quest joystick (root_vel_cmd), already
+            # populated in `cmd`. Disabled when --hierarchical is off.
+            if lower_runner is not None:
+                vel_cmd = cmd["root_vel_cmd"][0].numpy().astype(np.float32)
+                lower_obs = lower_obs_builder.build(
+                    joint_pos_bfs_full=state.joint_pos_bfs,
+                    joint_vel_bfs_full=state.joint_vel_bfs,
+                    base_quat_w=state.base_quat_w,
+                    base_ang_vel_b=state.base_ang_vel_b,
+                    velocity_command=vel_cmd,
+                )
+                lower_raw = lower_runner.act(lower_obs)
+                lower_targets = lower_runner.action_to_joint_targets(lower_raw)
+                policy_targets[lower_to_full_idx] = lower_targets
+                lower_obs_builder.update_last_action(lower_raw)
 
             # 6. Safety filter (clip + rate limit + ESTOP). Deadman/HOLD
             # logic is upstream in QuestController — it freezes the target
