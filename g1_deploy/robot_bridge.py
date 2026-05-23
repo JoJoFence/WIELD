@@ -68,11 +68,17 @@ SDK_JOINT_NAMES = [
 ]
 SDK_NUM_MOTORS = 29
 
-# Per-joint PD gains for the SDK LowCmd. Legs + arms match BeyondMimic /
-# robot_cfg.py (the gains the arm-reach policy trained against). Waist gains
-# match G1-Balance-RL training (kp_yaw=200, kp_roll/pitch=40, kd=5) so the
-# lower-body balance policy sees the same effective stiffness it trained on
-# in hierarchical mode. The SDK applies the PD loop in motor firmware at 1 kHz.
+# Per-joint PD gains for the SDK LowCmd. We *match BeyondMimic / robot_cfg.py*
+# so the real robot's PD response is the same as what the policy was trained
+# against. These ARE the gains that get sent every step (the SDK applies its
+# PD loop in motor firmware at 1 kHz).
+#
+# Note on waist: G1-Balance-RL training used kp=200/40/40 (yaw/roll/pitch) in
+# IsaacLab's implicit actuator model. Pushing that to the real SDK causes
+# motor chatter/grinding — the firmware can't deliver an ideal-PD response at
+# that stiffness. Keep waist at the BeyondMimic values; the gap with training
+# has to be closed on the *training* side (retrain with deploy-realistic gains)
+# rather than the deploy side.
 SDK_KP_BY_NAME = {
     "left_hip_pitch_joint": 40.18,  "right_hip_pitch_joint": 40.18,
     "left_hip_roll_joint": 99.10,   "right_hip_roll_joint": 99.10,
@@ -80,9 +86,9 @@ SDK_KP_BY_NAME = {
     "left_knee_joint": 99.10,       "right_knee_joint": 99.10,
     "left_ankle_pitch_joint": 28.50, "right_ankle_pitch_joint": 28.50,
     "left_ankle_roll_joint": 28.50,  "right_ankle_roll_joint": 28.50,
-    "waist_yaw_joint": 200.0,
-    "waist_roll_joint": 40.0,
-    "waist_pitch_joint": 40.0,
+    "waist_yaw_joint": 40.18,
+    "waist_roll_joint": 28.50,
+    "waist_pitch_joint": 28.50,
     "left_shoulder_pitch_joint": 14.25, "right_shoulder_pitch_joint": 14.25,
     "left_shoulder_roll_joint": 14.25,  "right_shoulder_roll_joint": 14.25,
     "left_shoulder_yaw_joint": 14.25,   "right_shoulder_yaw_joint": 14.25,
@@ -98,9 +104,9 @@ SDK_KD_BY_NAME = {
     "left_knee_joint": 6.31,        "right_knee_joint": 6.31,
     "left_ankle_pitch_joint": 1.81, "right_ankle_pitch_joint": 1.81,
     "left_ankle_roll_joint": 1.81,  "right_ankle_roll_joint": 1.81,
-    "waist_yaw_joint": 5.0,
-    "waist_roll_joint": 5.0,
-    "waist_pitch_joint": 5.0,
+    "waist_yaw_joint": 2.56,
+    "waist_roll_joint": 1.81,
+    "waist_pitch_joint": 1.81,
     "left_shoulder_pitch_joint": 0.91, "right_shoulder_pitch_joint": 0.91,
     "left_shoulder_roll_joint": 0.91,  "right_shoulder_roll_joint": 0.91,
     "left_shoulder_yaw_joint": 0.91,   "right_shoulder_yaw_joint": 0.91,
