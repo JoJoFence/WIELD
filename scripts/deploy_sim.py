@@ -89,6 +89,13 @@ def parse_args():
                         "the arm reach policy drives the arms.")
     p.add_argument("--lower_artifacts_dir", type=str,
                    default="deploy_artifacts/lower_body_v1")
+    p.add_argument("--hold_arms", action="store_true",
+                   help="Diagnostic for hierarchical mode: hold arm targets at "
+                        "the lower-body policy's expected arm default instead "
+                        "of running the reach policy. Bypasses Quest tracking "
+                        "of the arms but isolates whether the balance policy "
+                        "can stand when arms are exactly where it was trained "
+                        "to see them.")
     return p.parse_args()
 
 
@@ -223,6 +230,10 @@ def main():
             arm_indices_in_full=arm_to_full_idx,
         )
         print(f"[deploy_sim] lower-body policy: {args.lower_artifacts_dir}", flush=True)
+        if args.hold_arms:
+            print("[deploy_sim] --hold_arms ON: arm targets pinned to lower-body "
+                  "expected default; reach policy outputs ignored for arms.",
+                  flush=True)
 
     # In hierarchical mode, the reach (whole-body) policy and the lower-body
     # policy disagree on the default leg+waist pose (reach trained around a
@@ -235,6 +246,12 @@ def main():
     if lower_runner is not None:
         init_joint_pos_bfs = runner.default_joint_pos.copy()
         init_joint_pos_bfs[lower_to_full_idx] = lower_runner.default_joint_pos
+        # Diagnostic: also init arms at lower-body's expected arm default so
+        # there's no startup transient from reach-default → lower-body-default
+        # arm pose. Without this, --hold_arms is undermined by a ~50 ms
+        # arm-pull-in right at step 0 that can still upset balance.
+        if args.hold_arms:
+            init_joint_pos_bfs[arm_to_full_idx] = _default_arm
     else:
         init_joint_pos_bfs = runner.default_joint_pos
 
@@ -450,6 +467,14 @@ def main():
                 lower_raw = lower_runner.act(lower_obs)
                 lower_targets = lower_runner.action_to_joint_targets(lower_raw)
                 policy_targets[lower_to_full_idx] = lower_targets
+
+                # Diagnostic: pin arms at lower-body policy's expected arm
+                # default. Bypasses reach policy outputs for the arm joints
+                # so the balance policy sees arms exactly where it was trained.
+                # Use this to isolate "can the balance policy stand?" from
+                # the arm-default-pose / CoM-shift confound.
+                if args.hold_arms:
+                    policy_targets[arm_to_full_idx] = _default_arm
                 lower_obs_builder.update_last_action(lower_raw)
 
             # 5. Safety filter (clip + rate limit + ESTOP). We do NOT use
