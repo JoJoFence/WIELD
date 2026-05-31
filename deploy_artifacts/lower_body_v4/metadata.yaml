@@ -1,0 +1,105 @@
+obs_dim: 410
+per_frame_obs_dim: 82
+history_length: 5
+action_dim: 15
+action_scale: 0.25
+use_default_offset: true
+joint_order_bfs:
+- left_hip_pitch_joint
+- right_hip_pitch_joint
+- waist_yaw_joint
+- left_hip_roll_joint
+- right_hip_roll_joint
+- waist_roll_joint
+- left_hip_yaw_joint
+- right_hip_yaw_joint
+- waist_pitch_joint
+- left_knee_joint
+- right_knee_joint
+- left_ankle_pitch_joint
+- right_ankle_pitch_joint
+- left_ankle_roll_joint
+- right_ankle_roll_joint
+default_joint_pos_bfs:
+- -0.31200000643730164
+- -0.31200000643730164
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.6690000295639038
+- 0.6690000295639038
+- -0.3630000054836273
+- -0.3630000054836273
+- 0.0
+- 0.0
+arm_joint_order_bfs:
+- left_shoulder_pitch_joint
+- right_shoulder_pitch_joint
+- left_shoulder_roll_joint
+- right_shoulder_roll_joint
+- left_shoulder_yaw_joint
+- right_shoulder_yaw_joint
+- left_elbow_joint
+- right_elbow_joint
+- left_wrist_roll_joint
+- right_wrist_roll_joint
+- left_wrist_pitch_joint
+- right_wrist_pitch_joint
+- left_wrist_yaw_joint
+- right_wrist_yaw_joint
+default_arm_joint_pos_bfs:
+- 0.20000000298023224
+- 0.20000000298023224
+- 0.20000000298023224
+- -0.20000000298023224
+- 0.0
+- 0.0
+- 0.6000000238418579
+- 0.6000000238418579
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+- 0.0
+obs_layout_per_frame:
+- name: base_ang_vel
+  start: 0
+  end: 3
+  scale: 0.2
+- name: projected_gravity
+  start: 3
+  end: 6
+  scale: 1.0
+- name: velocity_commands
+  start: 6
+  end: 9
+  scale: 1.0
+- name: leg_waist_joint_pos_rel
+  start: 9
+  end: 24
+  scale: 1.0
+- name: leg_waist_joint_vel_rel
+  start: 24
+  end: 39
+  scale: 0.05
+- name: arm_joint_pos_rel
+  start: 39
+  end: 53
+  scale: 1.0
+- name: arm_joint_vel_rel
+  start: 53
+  end: 67
+  scale: 0.05
+- name: last_action
+  start: 67
+  end: 82
+  scale: 1.0
+history_order: oldest_to_newest
+source_checkpoint: /home/jonas/g1_env/G1-Balance-RL/logs/rsl_rl/g1_balance/phase5_robust_v1/model_33000.pt
+source_iter: 33000
+exported_at: '2026-05-30T10:35:35'

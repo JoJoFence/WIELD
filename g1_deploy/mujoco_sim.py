@@ -148,31 +148,47 @@ class G1MujocoSim:
 
     def reset(self):
         """Reset to keyframe (so scene objects spawn in place), then overlay
-        the robot's policy-default pose on top."""
+        the robot's policy-default pose on top.
+
+        Base z is computed from forward kinematics — the hardcoded 0.76 used
+        to work for shallow crouch (knee=0.3) but breaks for any pose with
+        more knee bend (e.g. deep crouch knee=0.669 needs ~0.60). We set the
+        joint pose, run mj_forward, find the lowest foot vertex, and raise
+        the base so feet just touch the floor.
+        """
         if self._keyframe_id is not None:
             mujoco.mj_resetDataKeyframe(self._model, self._data, self._keyframe_id)
         else:
             mujoco.mj_resetData(self._model, self._data)
 
-        # Overlay base pose (keyframe used z=1.0; we want z=0.76 to match
-        # BeyondMimic init the policy was trained against).
         a = self._base_qpos_adr
         self._data.qpos[a:a + 3] = self.SPAWN_BASE_POS
         self._data.qpos[a + 3:a + 7] = self.SPAWN_BASE_QUAT
-        # Zero base velocity.
         v = self._base_qvel_adr
         self._data.qvel[v:v + 6] = 0.0
 
-        # Overlay robot joint pose if we know the policy default.
         if self._default_joint_pos_bfs is not None:
             self._data.qpos[self._bfs_to_qpos] = self._default_joint_pos_bfs
             self._data.qvel[self._bfs_to_qvel] = 0.0
 
-        # Open grippers.
         self._data.qpos[self._grip_qpos_idx] = _GRIPPER_OPEN_M
         self._data.qvel[self._grip_qvel_idx] = 0.0
 
+        # Snap the base z so the lowest robot geom (foot) sits at z=0.
+        # Without this, deeper crouch poses spawn with the robot above the
+        # floor and free-fall into an OOD state the policy hasn't seen.
+        # We have to EXCLUDE the floor geom from the min — it sits at z=0
+        # and would always dominate when feet are above it.
         mujoco.mj_forward(self._model, self._data)
+        floor_gid = mujoco.mj_name2id(
+            self._model, mujoco.mjtObj.mjOBJ_GEOM, "floor"
+        )
+        robot_geom_z = np.delete(self._data.geom_xpos[:, 2], floor_gid) \
+            if floor_gid >= 0 else self._data.geom_xpos[:, 2]
+        min_z = float(robot_geom_z.min())
+        self._data.qpos[a + 2] -= min_z
+        mujoco.mj_forward(self._model, self._data)
+
         self._grip_target_pos[:] = _GRIPPER_OPEN_M
 
     def get_state(self) -> SimState:

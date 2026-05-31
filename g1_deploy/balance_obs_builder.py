@@ -44,6 +44,20 @@ PER_FRAME = 82
 HISTORY = 5
 TOTAL = PER_FRAME * HISTORY  # 410
 
+# (start, end) slices into the per-frame 82-D buffer, one per ObsTerm in
+# the IsaacLab policy group. Order must match the class-definition order
+# in G1-Balance-RL/balance_env_cfg.py:PolicyCfg.
+_TERM_SLICES = (
+    (0, 3),    # base_ang_vel
+    (3, 6),    # projected_gravity
+    (6, 9),    # velocity_commands
+    (9, 24),   # leg_waist_joint_pos_rel
+    (24, 39),  # leg_waist_joint_vel_rel
+    (39, 53),  # arm_joint_pos_rel
+    (53, 67),  # arm_joint_vel_rel
+    (67, 82),  # last_action
+)
+
 
 def _projected_gravity_b(base_quat_w_wxyz: np.ndarray) -> np.ndarray:
     """World gravity vector rotated into the base (pelvis) frame.
@@ -173,7 +187,17 @@ class BalanceObsBuilder:
         else:
             self._history.append(per_frame)
 
-        # IsaacLab default: oldest → newest concat along time, flat vector.
-        obs = np.concatenate(list(self._history), axis=0)
+        # IsaacLab ObservationManager layout: each ObsTerm maintains its own
+        # CircularBuffer of length HISTORY. When the group is concatenated
+        # with flatten_history_dim=True, each term contributes a flat block
+        # of [oldest_dim_0..d-1, next_oldest_dim_0..d-1, ..., newest]. Then
+        # terms are concatenated in class-definition order.
+        #
+        # NOT a frame-by-frame concat. Same 410 numbers but completely
+        # different positions — a frame-by-frame obs scrambles the inputs
+        # the policy was trained against.
+        frames = np.stack(list(self._history), axis=0)  # (HISTORY, 82)
+        blocks = [frames[:, s:e].reshape(-1) for s, e in _TERM_SLICES]
+        obs = np.concatenate(blocks, axis=0).astype(np.float32)
         assert obs.shape == (TOTAL,), f"obs is {obs.shape}, expected ({TOTAL},)"
         return obs

@@ -96,6 +96,16 @@ def parse_args():
                         "of the arms but isolates whether the balance policy "
                         "can stand when arms are exactly where it was trained "
                         "to see them.")
+    p.add_argument("--scripted_arms", action="store_true",
+                   help="Stress-test the lower-body balance policy by driving "
+                        "arms with smooth random sinusoids (like the training "
+                        "arm_disturbance) instead of running the reach policy. "
+                        "Tests balance against arm motion without needing Quest. "
+                        "Overrides --hold_arms.")
+    p.add_argument("--arm_sweep_amp", type=float, default=0.5,
+                   help="Max amplitude (rad) for --scripted_arms sinusoids. "
+                        "Training used 0.25; bump for stress testing.")
+    p.add_argument("--arm_sweep_seed", type=int, default=0)
     return p.parse_args()
 
 
@@ -230,7 +240,30 @@ def main():
             arm_indices_in_full=arm_to_full_idx,
         )
         print(f"[deploy_sim] lower-body policy: {args.lower_artifacts_dir}", flush=True)
-        if args.hold_arms:
+
+        # Scripted arm sweep params (used when --scripted_arms is on). One
+        # sinusoid per arm joint with random amp/freq/phase, regenerated
+        # each episode for variety. ~20% chance of zero amp on a joint
+        # (some joints idle so the disturbance is varied).
+        _arm_rng = np.random.default_rng(args.arm_sweep_seed)
+        _arm_amp = np.zeros(len(arm_to_full_idx), dtype=np.float32)
+        _arm_freq = np.ones(len(arm_to_full_idx), dtype=np.float32)
+        _arm_phase = np.zeros(len(arm_to_full_idx), dtype=np.float32)
+
+        def _resample_arm_sweep():
+            n = len(arm_to_full_idx)
+            _arm_amp[:] = _arm_rng.uniform(0.0, args.arm_sweep_amp, size=n)
+            _arm_amp[_arm_rng.uniform(0.0, 1.0, size=n) < 0.2] = 0.0
+            _arm_freq[:] = _arm_rng.uniform(0.1, 1.0, size=n)
+            _arm_phase[:] = _arm_rng.uniform(0.0, 2.0 * np.pi, size=n)
+
+        if args.scripted_arms:
+            _resample_arm_sweep()
+            print(f"[deploy_sim] --scripted_arms ON: arm targets driven by "
+                  f"random sinusoids (max amp={args.arm_sweep_amp:.2f} rad, "
+                  f"seed={args.arm_sweep_seed}). Reach policy outputs ignored "
+                  f"for arms.", flush=True)
+        elif args.hold_arms:
             print("[deploy_sim] --hold_arms ON: arm targets pinned to lower-body "
                   "expected default; reach policy outputs ignored for arms.",
                   flush=True)
@@ -468,12 +501,17 @@ def main():
                 lower_targets = lower_runner.action_to_joint_targets(lower_raw)
                 policy_targets[lower_to_full_idx] = lower_targets
 
-                # Diagnostic: pin arms at lower-body policy's expected arm
-                # default. Bypasses reach policy outputs for the arm joints
-                # so the balance policy sees arms exactly where it was trained.
-                # Use this to isolate "can the balance policy stand?" from
-                # the arm-default-pose / CoM-shift confound.
-                if args.hold_arms:
+                # Arm-target override: --scripted_arms drives arms with
+                # smooth sinusoids for balance stress testing; --hold_arms
+                # pins arms at the lower-body policy's expected default.
+                # Either bypasses the reach policy for arm joints.
+                if args.scripted_arms:
+                    t_sweep = step_idx * sim.dt_policy
+                    arm_targets = _default_arm + _arm_amp * np.sin(
+                        2.0 * np.pi * _arm_freq * t_sweep + _arm_phase
+                    )
+                    policy_targets[arm_to_full_idx] = arm_targets.astype(np.float32)
+                elif args.hold_arms:
                     policy_targets[arm_to_full_idx] = _default_arm
                 lower_obs_builder.update_last_action(lower_raw)
 
@@ -548,7 +586,18 @@ def main():
                     print(f"[deploy_sim] episode {episodes_done} done ({why}, skipped)", flush=True)
 
                 sim.reset()
+                if args.scripted_arms:
+                    _resample_arm_sweep()
                 state = sim.get_state()
+                # Stale state from the prior episode otherwise leaks into the
+                # next one: the obs builders' history + last_action would
+                # carry crumpled-state frames and the safety rate-limiter's
+                # _last_safe would anchor near a crashed pose. Reset all
+                # three to the fresh sim state.
+                obs_builder.reset()
+                if lower_obs_builder is not None:
+                    lower_obs_builder.reset()
+                safety.seed(state.joint_pos_bfs)
                 kin.set_joints(state.joint_pos_bfs, state.joint_vel_bfs)
                 rp_pos, rp_quat, _ = kin.body_pose_b("right_gripper_mount")
                 lp_pos, lp_quat, _ = kin.body_pose_b("left_gripper_mount")

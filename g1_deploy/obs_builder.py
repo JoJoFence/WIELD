@@ -90,7 +90,14 @@ class ReachObsBuilder:
     ):
         self.kin = kinematics
         self.default_joint_pos = np.asarray(default_joint_pos_bfs, dtype=np.float32).copy()
+        self._action_dim = int(action_dim)
         self._last_action = np.zeros(action_dim, dtype=np.float32)
+
+    def reset(self):
+        """Zero the last_action slot. Call on episode reset so the first
+        obs of a new episode doesn't carry the crash-era action from the
+        previous one."""
+        self._last_action[:] = 0.0
 
     def update_last_action(self, action: np.ndarray):
         """Record the policy action emitted at step t (becomes obs[101:130] at t+1)."""

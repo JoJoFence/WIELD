@@ -424,6 +424,11 @@
   </contact>
 
   <actuator>
+    <!-- SDK / BeyondMimic leg gains — match the real robot firmware AND
+         the Phase 4 (lower_body_v3) training config. The temporary bump
+         to unitree_rl_lab loco gains was a diagnostic for v2 (which
+         trained at the stiffer gains); v3 was retrained at these values
+         so MJCF can stay aligned with the real robot. -->
     <!-- Hip pitch/yaw, waist_yaw: 7520_14 motor  kp=40.18  kd=2.56 -->
     <position name="left_hip_pitch_joint"  joint="left_hip_pitch_joint"  kp="40.18" kv="2.56" ctrllimited="false"/>
     <position name="left_hip_yaw_joint"    joint="left_hip_yaw_joint"    kp="40.18" kv="2.56" ctrllimited="false"/>
